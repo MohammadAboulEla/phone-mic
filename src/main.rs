@@ -113,6 +113,23 @@ async fn run_setup() -> Result<bool> {
     Ok(true)
 }
 
+fn warn_audio_routing() {
+    if let Ok(playback) = platform::windows::default_playback_device_name() {
+        if playback.to_lowercase().contains("cable input") {
+            println!(
+                "Warning: default Windows playback device is '{playback}'. Switch it back to your speakers/headphones to avoid audio loopback."
+            );
+        }
+    }
+    if let Ok(capture) = platform::windows::default_capture_device_name() {
+        if !capture.to_lowercase().contains("cable output") {
+            println!(
+                "Warning: default Windows recording device is '{capture}' (apps won't hear phone mic unless set to 'CABLE Output' or via --setup)."
+            );
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -160,6 +177,8 @@ async fn main() -> Result<()> {
             "Warning: no virtual audio cable found; fell back to default output device '{}'.",
             engine.device_name()
         );
+    } else if engine.device_name().to_lowercase().contains("cable input") {
+        warn_audio_routing();
     }
 
     let url = engine.url();
@@ -176,9 +195,11 @@ async fn main() -> Result<()> {
 
     let mut events = engine.events();
     let device_rate = stats.sample_rate;
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut ctrl_c => {
                 break;
             }
             res = events.recv() => {

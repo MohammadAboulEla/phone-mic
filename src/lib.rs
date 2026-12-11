@@ -1,4 +1,5 @@
 pub mod config;
+#[cfg(windows)]
 pub mod platform;
 
 mod audio;
@@ -40,9 +41,12 @@ pub struct Stats {
 }
 
 /// Embedded phone-mic streaming engine.
+///
+/// Callers should invoke [`PhoneMic::stop`] for clean async shutdown; [`Drop`] performs a
+/// best-effort synchronous fallback.
 pub struct PhoneMic {
     url: String,
-    usb: bool,
+    usb_tunnel_active: bool,
     port: u16,
     audio: AudioSession,
     meters: Arc<Meters>,
@@ -93,7 +97,7 @@ impl PhoneMic {
         let meters = audio.meters.clone();
         Ok(Self {
             url,
-            usb: config.usb,
+            usb_tunnel_active: config.usb,
             port: config.port,
             audio,
             meters,
@@ -108,7 +112,12 @@ impl PhoneMic {
         audio: &AudioSession,
         events_tx: &broadcast::Sender<Event>,
     ) -> Result<(String, axum_server::Handle, JoinHandle<()>)> {
-        let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
+        let bind_ip = if config.usb {
+            [127, 0, 0, 1]
+        } else {
+            [0, 0, 0, 0]
+        };
+        let addr = SocketAddr::from((bind_ip, config.port));
         let listener = bind_tcp_listener(addr)?;
         let lan_ip = local_ip_address::local_ip().ok();
         let host = lan_ip
@@ -209,7 +218,8 @@ impl PhoneMic {
             let _ = task.await;
         }
         self.audio.stop();
-        if self.usb {
+        if self.usb_tunnel_active {
+            self.usb_tunnel_active = false;
             let port_arg = format!("tcp:{}", self.port);
             remove_adb_reverse(&port_arg).await;
         }
@@ -220,6 +230,13 @@ impl Drop for PhoneMic {
     fn drop(&mut self) {
         self.handle.shutdown();
         self.audio.stop();
+        if self.usb_tunnel_active {
+            self.usb_tunnel_active = false;
+            let port_arg = format!("tcp:{}", self.port);
+            let _ = std::process::Command::new("adb")
+                .args(["reverse", "--remove", &port_arg])
+                .status();
+        }
     }
 }
 

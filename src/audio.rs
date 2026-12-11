@@ -577,11 +577,9 @@ mod tests {
         let (mut prod, mut cons) = rb.split();
 
         let max_buffered = 1000;
-        // Prefill above max_buffered to trigger catch-up mode.
+        // Prefill above max_buffered to trigger catch-up mode, then push a ramp and drain the prefill.
         let prefill = vec![0.0f32; max_buffered + 10];
         assert_eq!(prod.push_slice(&prefill), prefill.len());
-        // Drain prefill after observing? No: keep ring occupied > max_buffered,
-        // and count only the newly pushed samples by draining prefill after push.
         let input: Vec<f32> = (1..=480).map(|i| i as f32 / 480.0).collect();
         let dropped = r.push_resampled(&input, &mut prod, max_buffered);
         assert!(dropped > 0);
