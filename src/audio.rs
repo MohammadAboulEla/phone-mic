@@ -13,7 +13,13 @@ const FADE_MS: u32 = 5;
 /// Soft limiter threshold; samples below it pass through unchanged.
 const LIMITER_KNEE: f32 = 0.9;
 
-const VIRTUAL_KEYWORDS: &[&str] = &["cable input", "audiorelay", "virtual"];
+const VIRTUAL_KEYWORDS: &[&str] = &["cable input", "audiorelay"];
+
+/// Returns true if the device name matches one of the preferred virtual audio keywords.
+pub fn is_virtual_device_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    VIRTUAL_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
 
 /// Lists all available output audio device names on the default host.
 pub fn list_output_devices() -> Result<Vec<String>> {
@@ -46,7 +52,9 @@ pub fn select_output_device(query: Option<&str>) -> Result<Device> {
                 }
             }
         }
-        anyhow::bail!("no output audio device matching '{q}'");
+        anyhow::bail!(
+            "no output audio device matching '{q}' (run with --list to see available devices)"
+        );
     }
 
     if let Ok(devices) = host.output_devices() {
@@ -72,8 +80,9 @@ pub fn select_output_device(query: Option<&str>) -> Result<Device> {
         }
     }
 
-    host.default_output_device()
-        .context("no default output audio device found")
+    host.default_output_device().context(
+        "no output audio devices found on this system (check Windows Sound settings or run --list)",
+    )
 }
 
 /// Stateful mono linear resampler converting `client_rate` to `device_rate`.

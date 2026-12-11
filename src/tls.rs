@@ -4,16 +4,16 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::PathBuf;
 
-fn cache_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("phone-mic")
+fn cache_dir() -> Result<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA").context(
+        "LOCALAPPDATA environment variable is not set; cannot locate TLS cache directory",
+    )?;
+    Ok(PathBuf::from(base).join("phone-mic"))
 }
 
 /// Loads a cached self-signed TLS config or generates a new one when missing or LAN IP changes.
 pub async fn load_or_generate_tls(lan_ip: Option<IpAddr>) -> Result<RustlsConfig> {
-    let dir = cache_dir();
+    let dir = cache_dir()?;
     fs::create_dir_all(&dir).context("failed to create TLS cache directory")?;
 
     let cert_path = dir.join("cert.pem");
