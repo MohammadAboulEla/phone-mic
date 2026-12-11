@@ -3,8 +3,9 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 /// Playback speed-up applied while draining an over-full jitter buffer (5% faster).
 const CATCH_UP_SPEEDUP: f64 = 1.05;
@@ -269,6 +270,124 @@ impl Playback {
 pub struct Meters {
     pub underruns: AtomicU64,
     pub dropped_samples: AtomicU64,
+    pub input_level_bits: AtomicU32,
+    pub buffered_samples: AtomicUsize,
+    pub connected: AtomicBool,
+    pub client_sample_rate: AtomicU32,
+}
+
+/// Metadata returned when the dedicated audio thread opens the output stream.
+pub struct AudioSession {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub device_name: String,
+    pub producer: Arc<Mutex<HeapProd<f32>>>,
+    pub target_buffer_samples: usize,
+    pub max_buffered_samples: usize,
+    pub meters: Arc<Meters>,
+    pub gain_bits: Arc<AtomicU32>,
+    stop_tx: mpsc::Sender<()>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AudioSession {
+    /// Updates the output gain at runtime (lock-free).
+    pub fn set_gain(&self, gain: f32) {
+        self.gain_bits
+            .store(sanitize_gain(gain).to_bits(), Ordering::Relaxed);
+    }
+
+    /// Signals the audio thread to drop the stream and waits for it to exit.
+    pub fn stop(&mut self) {
+        let _ = self.stop_tx.send(());
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AudioSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Opens the output stream on a dedicated thread (since `cpal::Stream` is `!Send`).
+pub fn start_audio_thread(
+    device_query: Option<String>,
+    gain: f32,
+    buffer_ms: u32,
+    on_error: Arc<dyn Fn(String) + Send + Sync>,
+) -> Result<AudioSession> {
+    let (init_tx, init_rx) = mpsc::sync_channel::<Result<AudioThreadInit>>(1);
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+
+    let thread = thread::Builder::new()
+        .name("phone-mic-audio".to_string())
+        .spawn(move || {
+            let init = (|| -> Result<(AudioOutput, AudioThreadInit)> {
+                let device = select_output_device(device_query.as_deref())?;
+                let output = AudioOutput::start(device, gain, buffer_ms, on_error)?;
+                let info = AudioThreadInit {
+                    sample_rate: output.sample_rate,
+                    channels: output.channels,
+                    device_name: output.device_name.clone(),
+                    producer: output.producer.clone(),
+                    target_buffer_samples: output.target_buffer_samples,
+                    max_buffered_samples: output.max_buffered_samples,
+                    meters: output.meters.clone(),
+                    gain_bits: output.gain_bits.clone(),
+                };
+                Ok((output, info))
+            })();
+
+            match init {
+                Ok((_output, info)) => {
+                    let _ = init_tx.send(Ok(info));
+                    let _ = stop_rx.recv();
+                }
+                Err(err) => {
+                    let _ = init_tx.send(Err(err));
+                }
+            }
+        })
+        .context("failed to spawn audio thread")?;
+
+    let info = match init_rx.recv() {
+        Ok(Ok(info)) => info,
+        Ok(Err(err)) => {
+            let _ = thread.join();
+            return Err(err);
+        }
+        Err(_) => {
+            let _ = thread.join();
+            anyhow::bail!("audio thread terminated before initialization");
+        }
+    };
+
+    Ok(AudioSession {
+        sample_rate: info.sample_rate,
+        channels: info.channels,
+        device_name: info.device_name,
+        producer: info.producer,
+        target_buffer_samples: info.target_buffer_samples,
+        max_buffered_samples: info.max_buffered_samples,
+        meters: info.meters,
+        gain_bits: info.gain_bits,
+        stop_tx,
+        thread: Some(thread),
+    })
+}
+
+struct AudioThreadInit {
+    sample_rate: u32,
+    channels: u16,
+    device_name: String,
+    producer: Arc<Mutex<HeapProd<f32>>>,
+    target_buffer_samples: usize,
+    max_buffered_samples: usize,
+    meters: Arc<Meters>,
+    gain_bits: Arc<AtomicU32>,
 }
 
 /// Manages the active `cpal` output stream and lock-free mono ring buffer.
@@ -278,6 +397,7 @@ pub struct AudioOutput {
     pub channels: u16,
     pub device_name: String,
     pub producer: Arc<Mutex<HeapProd<f32>>>,
+    pub target_buffer_samples: usize,
     pub max_buffered_samples: usize,
     pub meters: Arc<Meters>,
     gain_bits: Arc<AtomicU32>,
@@ -285,7 +405,12 @@ pub struct AudioOutput {
 
 impl AudioOutput {
     /// Opens the selected output device and starts playback from a lock-free ring buffer.
-    pub fn start(device: Device, gain: f32, buffer_ms: u32) -> Result<Self> {
+    pub fn start(
+        device: Device,
+        gain: f32,
+        buffer_ms: u32,
+        on_error: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Result<Self> {
         let device_name = device
             .name()
             .unwrap_or_else(|_| "Unknown Audio Device".to_string());
@@ -316,6 +441,7 @@ impl AudioOutput {
             gain_bits: gain_bits.clone(),
             meters: meters.clone(),
             playback,
+            on_error,
         };
         let stream = match sample_format {
             SampleFormat::F32 => build_stream::<f32>(&device, &stream_config, ctx)?,
@@ -333,17 +459,11 @@ impl AudioOutput {
             channels,
             device_name,
             producer: Arc::new(Mutex::new(prod)),
+            target_buffer_samples,
             max_buffered_samples,
             meters,
             gain_bits,
         })
-    }
-
-    /// Changes the output gain at runtime (lock-free).
-    #[allow(dead_code)] // Exposed through the engine API once the library split lands.
-    pub fn set_gain(&self, gain: f32) {
-        self.gain_bits
-            .store(sanitize_gain(gain).to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -362,6 +482,7 @@ struct CallbackContext {
     gain_bits: Arc<AtomicU32>,
     meters: Arc<Meters>,
     playback: Playback,
+    on_error: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 fn build_stream<T>(device: &Device, config: &StreamConfig, ctx: CallbackContext) -> Result<Stream>
@@ -374,14 +495,17 @@ where
         gain_bits,
         meters,
         mut playback,
+        on_error,
     } = ctx;
-    let err_fn = |err| eprintln!("audio stream error: {err}");
+    let err_fn = move |err| on_error(format!("audio stream error: {err}"));
 
     let stream = device.build_output_stream(
         config,
         move |data: &mut [T], _| {
             let gain = f32::from_bits(gain_bits.load(Ordering::Relaxed));
-            playback.begin_block(cons.occupied_len());
+            let occupied = cons.occupied_len();
+            meters.buffered_samples.store(occupied, Ordering::Relaxed);
+            playback.begin_block(occupied);
             for frame in data.chunks_mut(channels) {
                 let input = if playback.is_primed() {
                     cons.try_pop()
