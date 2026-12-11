@@ -10,7 +10,10 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 #[derive(Parser, Debug)]
-#[command(name = "phone-mic", about = "Stream phone microphone audio to a Windows virtual mic")]
+#[command(
+    name = "phone-mic",
+    about = "Stream phone microphone audio to a Windows virtual mic"
+)]
 struct Cli {
     /// List available output audio devices and exit
     #[arg(short, long)]
@@ -72,15 +75,19 @@ async fn main() -> Result<()> {
         if !status.success() {
             anyhow::bail!("`adb reverse {port_arg} {port_arg}` exited with {status}");
         }
-        println!("USB tunnel active: open http://localhost:{} on your phone", cli.port);
+        println!(
+            "USB tunnel active: open http://localhost:{} on your phone",
+            cli.port
+        );
     }
 
     let lan_ip = local_ip_address::local_ip().ok();
     let app = server::router(server::AppState {
-        producer: output.producer,
+        producer: output.producer.clone(),
         device_sample_rate: output.sample_rate,
         max_buffered_samples: output.max_buffered_samples,
         active_session: Arc::new(AtomicU64::new(0)),
+        meters: output.meters.clone(),
     });
 
     let addr = SocketAddr::from(([0, 0, 0, 0], cli.port));
@@ -92,7 +99,9 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|| "127.0.0.1".to_string());
             let url = format!("http://{host}:{}", cli.port);
             println!("Listening on {url}");
-            println!("Note: mobile browsers require HTTPS for mic access unless using localhost/USB.");
+            println!(
+                "Note: mobile browsers require HTTPS for mic access unless using localhost/USB."
+            );
         }
         axum_server::bind(addr)
             .serve(app.into_make_service())

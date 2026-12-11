@@ -183,21 +183,23 @@
           super();
           this.buf = new Int16Array(480);
           this.offset = 0;
+          this.sumSq = 0;
         }
         process(inputs) {
           const input = inputs[0];
           if (!input || !input[0]) return true;
           const ch = input[0];
-          let sumSq = 0;
           for (let i = 0; i < ch.length; i++) {
             const s = Math.max(-1, Math.min(1, ch[i]));
-            sumSq += s * s;
+            this.sumSq += s * s;
             this.buf[this.offset++] = s < 0 ? s * 0x8000 : s * 0x7FFF;
             if (this.offset >= this.buf.length) {
               const out = this.buf.slice();
-              const rms = Math.sqrt(sumSq / ch.length);
+              // RMS over the full chunk that is sent.
+              const rms = Math.sqrt(this.sumSq / this.buf.length);
               this.port.postMessage({ pcm: out.buffer, rms }, [out.buffer]);
               this.offset = 0;
+              this.sumSq = 0;
             }
           }
           return true;
@@ -223,6 +225,9 @@
     let gainNode = null;
     let workletNode = null;
     let wakeLock = null;
+    let reconnectTimer = null;
+    let reconnectDelay = 500;
+    const MAX_RECONNECT_DELAY = 5000;
 
     function getBoostValue() {
       const parsed = parseFloat(boostEl.value);
@@ -264,16 +269,30 @@
       toggleBtn.classList.add('active');
       setStatus('Connecting', 'connecting');
       infoEl.textContent = '';
+      reconnectDelay = 500;
+      connect();
+    }
 
+    function connect() {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${location.host}/ws`);
-      ws.binaryType = 'arraybuffer';
+      const socket = new WebSocket(`${proto}//${location.host}/ws`);
+      socket.binaryType = 'arraybuffer';
+      ws = socket;
 
-      ws.onmessage = async (ev) => {
+      socket.onmessage = async (ev) => {
         if (typeof ev.data !== 'string') return;
         let msg;
         try { msg = JSON.parse(ev.data); } catch { return; }
         if (msg.type !== 'config') return;
+        reconnectDelay = 500;
+
+        // Reconnect: keep the running audio graph if the server rate is unchanged.
+        if (audioCtx && audioCtx.sampleRate === (msg.sampleRate || 48000)) {
+          socket.send(JSON.stringify({ type: 'init', sampleRate: audioCtx.sampleRate }));
+          setStatus('Live', 'live');
+          return;
+        }
+        teardownAudio();
 
         try {
           mediaStream = await navigator.mediaDevices.getUserMedia({
@@ -299,8 +318,6 @@
           gainNode.gain.value = getBoostValue();
           workletNode = new AudioWorkletNode(audioCtx, 'pcm-capture');
 
-          ws.send(JSON.stringify({ type: 'init', sampleRate: audioCtx.sampleRate }));
-
           workletNode.port.onmessage = (e) => {
             if (ws && ws.readyState === WebSocket.OPEN) {
               ws.send(e.data.pcm);
@@ -311,10 +328,19 @@
 
           source.connect(gainNode);
           gainNode.connect(workletNode);
+
+          // User pressed Stop while the mic was being set up.
+          if (!active) {
+            teardownAudio();
+            return;
+          }
+          // Socket dropped during setup: the reconnect path re-sends init.
+          if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+          socket.send(JSON.stringify({ type: 'init', sampleRate: audioCtx.sampleRate }));
           setStatus('Live', 'live');
           infoEl.textContent = `${audioCtx.sampleRate} Hz mono PCM`;
 
-          if (navigator.wakeLock) {
+          if (navigator.wakeLock && !wakeLock) {
             try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
           }
         } catch (err) {
@@ -323,27 +349,34 @@
         }
       };
 
-      ws.onerror = () => {
-        if (active) stop('Error', 'error');
-      };
+      // onerror is always followed by onclose; reconnect is scheduled from onclose only.
+      socket.onerror = () => {};
 
-      ws.onclose = () => {
-        if (active) stop('Disconnected', '');
+      socket.onclose = () => {
+        if (ws !== socket || !active) return;
+        ws = null;
+        scheduleReconnect();
       };
     }
 
-    function stop(statusText = 'Idle', statusCls = '') {
-      active = false;
-      toggleBtn.textContent = 'Start Mic';
-      toggleBtn.classList.remove('active');
-      setStatus(statusText, statusCls);
+    function scheduleReconnect() {
+      if (reconnectTimer) return;
+      setStatus('Reconnecting', 'connecting');
       vuEl.style.width = '0%';
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (active) connect();
+      }, reconnectDelay);
+      reconnectDelay = Math.min(MAX_RECONNECT_DELAY, reconnectDelay * 2);
+    }
 
+    function teardownAudio() {
       if (gainNode) {
         gainNode.disconnect();
         gainNode = null;
       }
       if (workletNode) {
+        workletNode.port.onmessage = null;
         workletNode.disconnect();
         workletNode = null;
       }
@@ -355,6 +388,20 @@
         audioCtx.close().catch(() => {});
         audioCtx = null;
       }
+    }
+
+    function stop(statusText = 'Idle', statusCls = '') {
+      active = false;
+      toggleBtn.textContent = 'Start Mic';
+      toggleBtn.classList.remove('active');
+      setStatus(statusText, statusCls);
+      vuEl.style.width = '0%';
+
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      teardownAudio();
       if (ws) {
         ws.onclose = null;
         ws.close();

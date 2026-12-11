@@ -1,10 +1,17 @@
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Device, SampleFormat, Stream, StreamConfig};
+use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Playback speed-up applied while draining an over-full jitter buffer (5% faster).
+const CATCH_UP_SPEEDUP: f64 = 1.05;
+/// Fade length used when audio stops (underrun) or resumes.
+const FADE_MS: u32 = 5;
+/// Soft limiter threshold; samples below it pass through unchanged.
+const LIMITER_KNEE: f32 = 0.9;
 
 const VIRTUAL_KEYWORDS: &[&str] = &["cable input", "audiorelay", "virtual"];
 
@@ -50,7 +57,10 @@ pub fn select_output_device(query: Option<&str>) -> Result<Device> {
             }
         }
         for kw in VIRTUAL_KEYWORDS {
-            if let Some(pos) = named_devices.iter().position(|(lower, _)| lower.contains(kw)) {
+            if let Some(pos) = named_devices
+                .iter()
+                .position(|(lower, _)| lower.contains(kw))
+            {
                 return Ok(named_devices.swap_remove(pos).1);
             }
         }
@@ -67,6 +77,10 @@ pub fn select_output_device(query: Option<&str>) -> Result<Device> {
 }
 
 /// Stateful mono linear resampler converting `client_rate` to `device_rate`.
+///
+/// Also bounds latency: while the ring buffer is above `max_buffered_samples` it plays
+/// slightly faster (by skipping interpolated positions) until the fill drops back to
+/// `max_buffered_samples / 2` (the target), instead of dropping whole frames.
 pub struct LinearResampler {
     client_rate: u32,
     device_rate: u32,
@@ -74,6 +88,8 @@ pub struct LinearResampler {
     pos: f64,
     last_sample: f32,
     initialized: bool,
+    catching_up: bool,
+    skipped_acc: f64,
 }
 
 impl LinearResampler {
@@ -88,34 +104,49 @@ impl LinearResampler {
             pos: 0.0,
             last_sample: 0.0,
             initialized: false,
+            catching_up: false,
+            skipped_acc: 0.0,
         }
     }
 
-    /// Resamples mono `f32` samples and pushes them into the ring buffer, dropping excess on drift.
+    /// Returns true when client and device rates match (no rate conversion).
+    pub fn is_passthrough(&self) -> bool {
+        self.client_rate == self.device_rate
+    }
+
+    /// Resamples mono `f32` samples into the ring buffer and returns the number of input
+    /// samples dropped (skipped during catch-up or lost because the ring was full).
     pub fn push_resampled(
         &mut self,
         input: &[f32],
         prod: &mut HeapProd<f32>,
         max_buffered_samples: usize,
-    ) {
-        if input.is_empty() {
-            return;
+    ) -> u64 {
+        let Some(&last_input) = input.last() else {
+            return 0;
+        };
+
+        // Hysteresis: start catching up above the ceiling, stop once back at the target.
+        let occupied = prod.occupied_len();
+        if occupied > max_buffered_samples {
+            self.catching_up = true;
+        } else if occupied <= max_buffered_samples / 2 {
+            self.catching_up = false;
         }
 
-        if prod.occupied_len() > max_buffered_samples {
-            // Drop incoming frame when buffer drifts above target ceiling to keep latency bounded.
-            self.last_sample = *input.last().unwrap_or(&0.0);
-            return;
-        }
-
-        if self.client_rate == self.device_rate {
-            for &sample in input {
-                let _ = prod.try_push(sample);
-            }
-            self.last_sample = *input.last().unwrap_or(&0.0);
+        if self.is_passthrough() && !self.catching_up {
+            let pushed = prod.push_slice(input);
+            self.last_sample = last_input;
             self.initialized = true;
-            return;
+            self.pos = 0.0;
+            return (input.len() - pushed) as u64;
         }
+
+        let step = if self.catching_up {
+            self.step * CATCH_UP_SPEEDUP
+        } else {
+            self.step
+        };
 
         if !self.initialized {
             self.last_sample = input[0];
@@ -124,6 +155,8 @@ impl LinearResampler {
         }
 
         let len = input.len() as f64;
+        let mut produced = 0u64;
+        let mut dropped = 0u64;
         while self.pos < len {
             let idx = self.pos.floor() as isize;
             let frac = (self.pos - idx as f64) as f32;
@@ -135,14 +168,98 @@ impl LinearResampler {
             let s1 = input[idx.clamp(0, input.len() as isize - 1) as usize];
             let out = s0 + (s1 - s0) * frac;
             if prod.try_push(out).is_err() {
+                // Ring full: discard the rest of this frame but keep only the fractional
+                // phase, so the next frame starts cleanly instead of replaying stale positions.
+                dropped += (len - self.pos).ceil() as u64;
+                self.pos = self.pos.fract();
                 break;
             }
-            self.pos += self.step;
+            produced += 1;
+            self.pos += step;
+        }
+        if self.pos >= len {
+            self.pos -= len;
         }
 
-        self.pos -= len;
-        self.last_sample = *input.last().unwrap_or(&0.0);
+        // Account for input skipped by the catch-up speed-up.
+        self.skipped_acc += produced as f64 * (step - self.step);
+        let skipped = self.skipped_acc.floor();
+        self.skipped_acc -= skipped;
+
+        self.last_sample = last_input;
+        dropped + skipped as u64
     }
+}
+
+/// Cheap soft limiter: linear below `LIMITER_KNEE`, tanh-shaped above it, never exceeds 1.0.
+pub fn soft_limit(x: f32) -> f32 {
+    let magnitude = x.abs();
+    if magnitude <= LIMITER_KNEE {
+        return x;
+    }
+    let headroom = 1.0 - LIMITER_KNEE;
+    let over = (magnitude - LIMITER_KNEE) / headroom;
+    (LIMITER_KNEE + headroom * over.tanh()).copysign(x)
+}
+
+/// Output-side jitter buffer state: prefill gating plus fade-out/fade-in around underruns.
+pub struct Playback {
+    prefill: usize,
+    primed: bool,
+    envelope: f32,
+    fade_step: f32,
+    held: f32,
+}
+
+impl Playback {
+    /// Creates a playback state that waits for `prefill` buffered samples before playing.
+    pub fn new(sample_rate: u32, prefill: usize) -> Self {
+        let fade_samples = (sample_rate * FADE_MS / 1000).max(1);
+        Self {
+            prefill: prefill.max(1),
+            primed: false,
+            envelope: 0.0,
+            fade_step: 1.0 / fade_samples as f32,
+            held: 0.0,
+        }
+    }
+
+    /// Called once per device callback with the current ring fill; arms playback once prefilled.
+    pub fn begin_block(&mut self, available: usize) {
+        if !self.primed && available >= self.prefill {
+            self.primed = true;
+        }
+    }
+
+    /// True while samples should be pulled from the ring buffer.
+    pub fn is_primed(&self) -> bool {
+        self.primed
+    }
+
+    /// Produces the next output sample. Returns `(sample, underrun_started)`.
+    pub fn next(&mut self, input: Option<f32>) -> (f32, bool) {
+        match input {
+            Some(sample) => {
+                self.envelope = (self.envelope + self.fade_step).min(1.0);
+                self.held = sample;
+                (sample * self.envelope, false)
+            }
+            None => {
+                // Ramp the last real sample to zero instead of jumping, then wait for prefill again.
+                let underrun_started = self.primed;
+                self.primed = false;
+                self.envelope = (self.envelope - self.fade_step).max(0.0);
+                (self.held * self.envelope, underrun_started)
+            }
+        }
+    }
+}
+
+/// Lock-free counters shared between the audio callback, the server and the caller.
+#[derive(Default)]
+pub struct Meters {
+    pub underruns: AtomicU64,
+    pub dropped_samples: AtomicU64,
 }
 
 /// Manages the active `cpal` output stream and lock-free mono ring buffer.
@@ -153,6 +270,8 @@ pub struct AudioOutput {
     pub device_name: String,
     pub producer: Arc<Mutex<HeapProd<f32>>>,
     pub max_buffered_samples: usize,
+    pub meters: Arc<Meters>,
+    gain_bits: Arc<AtomicU32>,
 }
 
 impl AudioOutput {
@@ -177,17 +296,27 @@ impl AudioOutput {
 
         let rb = HeapRb::<f32>::new(capacity);
         let (prod, cons) = rb.split();
-        let gain_bits = Arc::new(AtomicU32::new(gain.to_bits()));
+        let gain_bits = Arc::new(AtomicU32::new(sanitize_gain(gain).to_bits()));
+        let meters = Arc::new(Meters::default());
+        // Prefill equals the target, so steady-state latency is ~buffer_ms (no hidden extra).
+        let playback = Playback::new(sample_rate, target_buffer_samples);
 
-        let stream = build_stream_for_format(
-            &device,
-            &stream_config,
-            sample_format,
-            channels as usize,
+        let ctx = CallbackContext {
+            channels: channels as usize,
             cons,
-            gain_bits,
-        )?;
-        stream.play().context("failed to start audio output stream")?;
+            gain_bits: gain_bits.clone(),
+            meters: meters.clone(),
+            playback,
+        };
+        let stream = match sample_format {
+            SampleFormat::F32 => build_stream::<f32>(&device, &stream_config, ctx)?,
+            SampleFormat::I16 => build_stream::<i16>(&device, &stream_config, ctx)?,
+            SampleFormat::U16 => build_stream::<u16>(&device, &stream_config, ctx)?,
+            other => anyhow::bail!("unsupported sample format: {other:?}"),
+        };
+        stream
+            .play()
+            .context("failed to start audio output stream")?;
 
         Ok(Self {
             _stream: stream,
@@ -196,61 +325,70 @@ impl AudioOutput {
             device_name,
             producer: Arc::new(Mutex::new(prod)),
             max_buffered_samples,
+            meters,
+            gain_bits,
         })
+    }
+
+    /// Changes the output gain at runtime (lock-free).
+    #[allow(dead_code)] // Exposed through the engine API once the library split lands.
+    pub fn set_gain(&self, gain: f32) {
+        self.gain_bits
+            .store(sanitize_gain(gain).to_bits(), Ordering::Relaxed);
     }
 }
 
-fn build_stream_for_format(
-    device: &Device,
-    config: &StreamConfig,
-    format: SampleFormat,
+fn sanitize_gain(gain: f32) -> f32 {
+    if gain.is_finite() {
+        gain.max(0.0)
+    } else {
+        1.0
+    }
+}
+
+/// State moved into the real-time audio callback.
+struct CallbackContext {
     channels: usize,
-    mut cons: HeapCons<f32>,
+    cons: HeapCons<f32>,
     gain_bits: Arc<AtomicU32>,
-) -> Result<Stream> {
+    meters: Arc<Meters>,
+    playback: Playback,
+}
+
+fn build_stream<T>(device: &Device, config: &StreamConfig, ctx: CallbackContext) -> Result<Stream>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let CallbackContext {
+        channels,
+        mut cons,
+        gain_bits,
+        meters,
+        mut playback,
+    } = ctx;
     let err_fn = |err| eprintln!("audio stream error: {err}");
 
-    let stream = match format {
-        SampleFormat::F32 => device.build_output_stream(
-            config,
-            move |data: &mut [f32], _| {
-                let gain = f32::from_bits(gain_bits.load(Ordering::Relaxed));
-                for frame in data.chunks_mut(channels) {
-                    let s = (cons.try_pop().unwrap_or(0.0) * gain).clamp(-1.0, 1.0);
-                    frame.fill(s);
+    let stream = device.build_output_stream(
+        config,
+        move |data: &mut [T], _| {
+            let gain = f32::from_bits(gain_bits.load(Ordering::Relaxed));
+            playback.begin_block(cons.occupied_len());
+            for frame in data.chunks_mut(channels) {
+                let input = if playback.is_primed() {
+                    cons.try_pop()
+                } else {
+                    None
+                };
+                let (sample, underrun_started) = playback.next(input);
+                if underrun_started {
+                    meters.underruns.fetch_add(1, Ordering::Relaxed);
                 }
-            },
-            err_fn,
-            None,
-        )?,
-        SampleFormat::I16 => device.build_output_stream(
-            config,
-            move |data: &mut [i16], _| {
-                let gain = f32::from_bits(gain_bits.load(Ordering::Relaxed));
-                for frame in data.chunks_mut(channels) {
-                    let s = (cons.try_pop().unwrap_or(0.0) * gain).clamp(-1.0, 1.0);
-                    let v = (s * i16::MAX as f32) as i16;
-                    frame.fill(v);
-                }
-            },
-            err_fn,
-            None,
-        )?,
-        SampleFormat::U16 => device.build_output_stream(
-            config,
-            move |data: &mut [u16], _| {
-                let gain = f32::from_bits(gain_bits.load(Ordering::Relaxed));
-                for frame in data.chunks_mut(channels) {
-                    let s = (cons.try_pop().unwrap_or(0.0) * gain).clamp(-1.0, 1.0);
-                    let v = ((s * 0.5 + 0.5) * u16::MAX as f32) as u16;
-                    frame.fill(v);
-                }
-            },
-            err_fn,
-            None,
-        )?,
-        other => anyhow::bail!("unsupported sample format: {other:?}"),
-    };
+                frame.fill(T::from_sample(soft_limit(sample * gain)));
+            }
+        },
+        err_fn,
+        None,
+    )?;
 
     Ok(stream)
 }

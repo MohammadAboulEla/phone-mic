@@ -1,4 +1,4 @@
-use crate::audio::LinearResampler;
+use crate::audio::{LinearResampler, Meters};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::{Html, IntoResponse};
@@ -18,6 +18,7 @@ pub struct AppState {
     pub device_sample_rate: u32,
     pub max_buffered_samples: usize,
     pub active_session: Arc<AtomicU64>,
+    pub meters: Arc<Meters>,
 }
 
 #[derive(Serialize)]
@@ -82,20 +83,33 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                         resampler =
                             LinearResampler::new(init.sample_rate, state.device_sample_rate);
                         println!(
-                            "Session #{session_id} stream: {} Hz -> {} Hz",
-                            init.sample_rate, state.device_sample_rate
+                            "Session #{session_id} stream: {} Hz -> {} Hz ({})",
+                            init.sample_rate,
+                            state.device_sample_rate,
+                            if resampler.is_passthrough() {
+                                "passthrough, resampling inactive"
+                            } else {
+                                "resampling active"
+                            }
                         );
                     }
                 }
             }
             Message::Binary(bytes) => {
                 pcm_buf.clear();
-                for chunk in bytes.chunks_exact(2) {
-                    let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0;
+                for chunk in bytes.as_chunks::<2>().0 {
+                    let sample = i16::from_le_bytes(*chunk) as f32 / 32768.0;
                     pcm_buf.push(sample);
                 }
                 if let Ok(mut prod) = state.producer.lock() {
-                    resampler.push_resampled(&pcm_buf, &mut prod, state.max_buffered_samples);
+                    let dropped =
+                        resampler.push_resampled(&pcm_buf, &mut prod, state.max_buffered_samples);
+                    if dropped > 0 {
+                        state
+                            .meters
+                            .dropped_samples
+                            .fetch_add(dropped, Ordering::Relaxed);
+                    }
                 }
             }
             Message::Close(_) => break,
