@@ -525,3 +525,173 @@ where
 
     Ok(stream)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resampler_same_rate_passthrough() {
+        let mut r = LinearResampler::new(48_000, 48_000);
+        assert!(r.is_passthrough());
+
+        let rb = HeapRb::<f32>::new(4096);
+        let (mut prod, mut cons) = rb.split();
+        let input: Vec<f32> = (0..480).map(|i| (i as f32 / 480.0) * 0.5).collect();
+        let dropped = r.push_resampled(&input, &mut prod, 2048);
+        assert_eq!(dropped, 0);
+
+        let out: Vec<f32> = std::iter::from_fn(|| cons.try_pop()).collect();
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn resampler_44100_to_48000_length_ratio() {
+        let mut r = LinearResampler::new(44_100, 48_000);
+        assert!(!r.is_passthrough());
+
+        let rb = HeapRb::<f32>::new(16_384);
+        let (mut prod, mut cons) = rb.split();
+
+        let mut total_out = 0usize;
+        let chunk: Vec<f32> = (0..441).map(|i| (i as f32 * 0.01).sin()).collect();
+        for _ in 0..10 {
+            let dropped = r.push_resampled(&chunk, &mut prod, 16_384);
+            assert_eq!(dropped, 0);
+            while cons.try_pop().is_some() {
+                total_out += 1;
+            }
+        }
+
+        // 4410 samples at 44.1 kHz -> ~4800 samples at 48 kHz.
+        assert!(
+            (total_out as isize - 4800).abs() <= 2,
+            "expected ~4800 samples, got {total_out}"
+        );
+    }
+
+    #[test]
+    fn resampler_overflow_catches_up_smoothly() {
+        let mut r = LinearResampler::new(48_000, 48_000);
+        let rb = HeapRb::<f32>::new(4096);
+        let (mut prod, mut cons) = rb.split();
+
+        let max_buffered = 1000;
+        // Prefill above max_buffered to trigger catch-up mode.
+        let prefill = vec![0.0f32; max_buffered + 10];
+        assert_eq!(prod.push_slice(&prefill), prefill.len());
+        // Drain prefill after observing? No: keep ring occupied > max_buffered,
+        // and count only the newly pushed samples by draining prefill after push.
+        let input: Vec<f32> = (1..=480).map(|i| i as f32 / 480.0).collect();
+        let dropped = r.push_resampled(&input, &mut prod, max_buffered);
+        assert!(dropped > 0);
+
+        for _ in 0..prefill.len() {
+            assert!(cons.try_pop().is_some());
+        }
+        let pushed: Vec<f32> = std::iter::from_fn(|| cons.try_pop()).collect();
+        // Catch-up plays at 1.05x, so ~480 / 1.05 = 457 samples are pushed.
+        assert!(
+            pushed.len() > 400 && pushed.len() < 480,
+            "pushed={}",
+            pushed.len()
+        );
+        // Ramp stays monotonic and continuous without big jumps.
+        for w in pushed.windows(2) {
+            assert!(w[1] >= w[0], "non-monotonic: {} -> {}", w[0], w[1]);
+            assert!((w[1] - w[0]).abs() < 0.02, "jump: {} -> {}", w[0], w[1]);
+        }
+    }
+
+    #[test]
+    fn resampler_ring_full_preserves_phase_without_negative_drift() {
+        let mut r = LinearResampler::new(44_100, 48_000);
+        let rb = HeapRb::<f32>::new(100);
+        let (mut prod, mut cons) = rb.split();
+
+        let input: Vec<f32> = (0..200).map(|i| i as f32 / 200.0).collect();
+        let dropped = r.push_resampled(&input, &mut prod, 1000);
+        assert!(dropped > 0);
+        assert_eq!(prod.occupied_len(), 100);
+
+        // Drain the ring, then push a smaller frame that fits; pos must stay in [0, 1).
+        while cons.try_pop().is_some() {}
+        let next_input: Vec<f32> = (0..80).map(|i| i as f32 / 80.0).collect();
+        let dropped2 = r.push_resampled(&next_input, &mut prod, 1000);
+        assert_eq!(dropped2, 0);
+        assert!(prod.occupied_len() >= 85 && prod.occupied_len() <= 89);
+    }
+
+    #[test]
+    fn soft_limit_properties() {
+        for &x in &[-0.9f32, -0.5, 0.0, 0.5, 0.9] {
+            assert_eq!(soft_limit(x), x);
+        }
+        let mut prev = -1.0f32;
+        for i in -50..=50 {
+            let x = i as f32 * 0.1;
+            let y = soft_limit(x);
+            assert!(y.abs() <= 1.0, "soft_limit({x}) = {y} exceeded 1.0");
+            if x.abs() <= 1.5 {
+                assert!(y.abs() < 1.0, "soft_limit({x}) = {y} reached 1.0");
+            }
+            assert!(y >= prev, "not monotonic at {x}");
+            assert!(
+                (y + soft_limit(-x)).abs() < 1e-6,
+                "not odd-symmetric at {x}"
+            );
+            prev = y;
+        }
+    }
+
+    #[test]
+    fn playback_prefill_and_fade_on_underrun() {
+        let sample_rate = 48_000;
+        let prefill = 10;
+        let fade_samples = (sample_rate * FADE_MS / 1000) as usize; // 240
+        let mut pb = Playback::new(sample_rate, prefill);
+
+        // Silent until prefill is reached.
+        pb.begin_block(prefill - 1);
+        assert!(!pb.is_primed());
+        let (s, underrun) = pb.next(None);
+        assert_eq!(s, 0.0);
+        assert!(!underrun);
+
+        // Once prefilled, fades in to full level over ~5 ms.
+        pb.begin_block(prefill);
+        assert!(pb.is_primed());
+        let mut last = 0.0f32;
+        for _ in 0..fade_samples {
+            let (s, underrun) = pb.next(Some(0.8));
+            assert!(!underrun);
+            assert!(s > last);
+            last = s;
+        }
+        let (full, _) = pb.next(Some(0.8));
+        assert!((full - 0.8).abs() < 1e-5);
+
+        // Underrun: triggers once, then ramps held sample down to 0.0.
+        let (s1, u1) = pb.next(None);
+        assert!(u1);
+        assert!(!pb.is_primed());
+        assert!(s1 < 0.8 && s1 > 0.0);
+
+        let mut prev = s1;
+        for _ in 1..fade_samples {
+            let (s, u) = pb.next(None);
+            assert!(!u);
+            assert!(s <= prev);
+            prev = s;
+        }
+        let (zero, _) = pb.next(None);
+        assert_eq!(zero, 0.0);
+
+        // Re-prefills and fades back in.
+        pb.begin_block(prefill);
+        assert!(pb.is_primed());
+        let (resumed, u) = pb.next(Some(0.5));
+        assert!(!u);
+        assert!(resumed > 0.0 && resumed < 0.5);
+    }
+}
