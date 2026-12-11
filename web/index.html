@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#0f172a" />
+  <title>Phone Mic</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f172a;
+      --card: #1e293b;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #22c55e;
+      --danger: #ef4444;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .card {
+      width: 100%;
+      max-width: 380px;
+      background: var(--card);
+      border-radius: 18px;
+      padding: 24px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 20px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.25rem;
+      font-weight: 700;
+    }
+    .badge {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: #334155;
+      color: var(--muted);
+    }
+    .badge.live { background: rgba(34, 197, 94, 0.2); color: var(--accent); }
+    .badge.connecting { background: rgba(245, 158, 11, 0.2); color: var(--warn); }
+    .badge.error { background: rgba(239, 68, 68, 0.2); color: var(--danger); }
+
+    .vu-wrap {
+      height: 14px;
+      background: #0f172a;
+      border-radius: 999px;
+      overflow: hidden;
+      margin-bottom: 22px;
+    }
+    .vu-bar {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #22c55e, #eab308, #ef4444);
+      transition: width 60ms linear;
+    }
+
+    button {
+      width: 100%;
+      padding: 16px;
+      border: none;
+      border-radius: 12px;
+      font-size: 1.05rem;
+      font-weight: 700;
+      cursor: pointer;
+      color: #052e16;
+      background: var(--accent);
+      margin-bottom: 20px;
+    }
+    button.active {
+      color: #fff;
+      background: var(--danger);
+    }
+
+    .opts {
+      display: grid;
+      gap: 12px;
+      font-size: 0.95rem;
+      color: var(--muted);
+    }
+    label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+    }
+    input[type="checkbox"] {
+      width: 20px;
+      height: 20px;
+      accent-color: var(--accent);
+    }
+    .boost {
+      margin-bottom: 18px;
+      font-size: 0.95rem;
+      color: var(--muted);
+    }
+    .boost-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 8px;
+    }
+    #boostVal {
+      color: var(--text);
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .info {
+      margin-top: 16px;
+      font-size: 0.8rem;
+      color: var(--muted);
+      text-align: center;
+      min-height: 1.2em;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="header">
+      <h1>Phone Mic</h1>
+      <span id="status" class="badge">Idle</span>
+    </div>
+
+    <div class="vu-wrap"><div id="vu" class="vu-bar"></div></div>
+
+    <button id="toggleBtn" type="button">Start Mic</button>
+
+    <div class="boost">
+      <div class="boost-head">
+        <span>Mic Boost</span>
+        <span id="boostVal">1.0x</span>
+      </div>
+      <input id="boost" type="range" min="0.5" max="5.0" step="0.1" value="1.0" />
+    </div>
+
+    <div class="opts">
+      <label>
+        <span>Noise Suppression</span>
+        <input id="ns" type="checkbox" checked />
+      </label>
+      <label>
+        <span>Auto Gain</span>
+        <input id="agc" type="checkbox" checked />
+      </label>
+      <label>
+        <span>Echo Cancellation</span>
+        <input id="aec" type="checkbox" />
+      </label>
+    </div>
+
+    <div id="info" class="info"></div>
+  </main>
+
+  <script>
+    const WORKLET_CODE = `
+      class PcmCaptureProcessor extends AudioWorkletProcessor {
+        constructor() {
+          super();
+          this.buf = new Int16Array(480);
+          this.offset = 0;
+        }
+        process(inputs) {
+          const input = inputs[0];
+          if (!input || !input[0]) return true;
+          const ch = input[0];
+          let sumSq = 0;
+          for (let i = 0; i < ch.length; i++) {
+            const s = Math.max(-1, Math.min(1, ch[i]));
+            sumSq += s * s;
+            this.buf[this.offset++] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+            if (this.offset >= this.buf.length) {
+              const out = this.buf.slice();
+              const rms = Math.sqrt(sumSq / ch.length);
+              this.port.postMessage({ pcm: out.buffer, rms }, [out.buffer]);
+              this.offset = 0;
+            }
+          }
+          return true;
+        }
+      }
+      registerProcessor('pcm-capture', PcmCaptureProcessor);
+    `;
+
+    const toggleBtn = document.getElementById('toggleBtn');
+    const statusEl = document.getElementById('status');
+    const vuEl = document.getElementById('vu');
+    const infoEl = document.getElementById('info');
+    const nsEl = document.getElementById('ns');
+    const agcEl = document.getElementById('agc');
+    const aecEl = document.getElementById('aec');
+    const boostEl = document.getElementById('boost');
+    const boostValEl = document.getElementById('boostVal');
+
+    let active = false;
+    let ws = null;
+    let audioCtx = null;
+    let mediaStream = null;
+    let gainNode = null;
+    let workletNode = null;
+    let wakeLock = null;
+
+    function getBoostValue() {
+      const parsed = parseFloat(boostEl.value);
+      return Number.isFinite(parsed) ? Math.min(5.0, Math.max(0.5, parsed)) : 1.0;
+    }
+
+    try {
+      const savedBoost = parseFloat(localStorage.getItem('phone-mic-boost'));
+      if (Number.isFinite(savedBoost)) {
+        const clamped = Math.min(5.0, Math.max(0.5, savedBoost));
+        boostEl.value = clamped.toFixed(1);
+      }
+    } catch {}
+    boostValEl.textContent = getBoostValue().toFixed(1) + 'x';
+
+    boostEl.addEventListener('input', () => {
+      const val = getBoostValue();
+      boostValEl.textContent = val.toFixed(1) + 'x';
+      try { localStorage.setItem('phone-mic-boost', val.toFixed(1)); } catch {}
+      if (gainNode && audioCtx) {
+        gainNode.gain.setTargetAtTime(val, audioCtx.currentTime, 0.015);
+      }
+    });
+
+    function setStatus(text, cls) {
+      statusEl.textContent = text;
+      statusEl.className = 'badge' + (cls ? ' ' + cls : '');
+    }
+
+    async function start() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setStatus('HTTPS Required', 'error');
+        infoEl.textContent = 'Browser blocked mic access. Use HTTPS or USB localhost.';
+        return;
+      }
+
+      active = true;
+      toggleBtn.textContent = 'Stop Mic';
+      toggleBtn.classList.add('active');
+      setStatus('Connecting', 'connecting');
+      infoEl.textContent = '';
+
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${location.host}/ws`);
+      ws.binaryType = 'arraybuffer';
+
+      ws.onmessage = async (ev) => {
+        if (typeof ev.data !== 'string') return;
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch { return; }
+        if (msg.type !== 'config') return;
+
+        try {
+          mediaStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              channelCount: 1,
+              noiseSuppression: nsEl.checked,
+              autoGainControl: agcEl.checked,
+              echoCancellation: aecEl.checked,
+            },
+            video: false,
+          });
+
+          audioCtx = new AudioContext({ sampleRate: msg.sampleRate || 48000 });
+          if (audioCtx.state === 'suspended') await audioCtx.resume();
+
+          const blob = new Blob([WORKLET_CODE], { type: 'application/javascript' });
+          const workletUrl = URL.createObjectURL(blob);
+          await audioCtx.audioWorklet.addModule(workletUrl);
+          URL.revokeObjectURL(workletUrl);
+
+          const source = audioCtx.createMediaStreamSource(mediaStream);
+          gainNode = audioCtx.createGain();
+          gainNode.gain.value = getBoostValue();
+          workletNode = new AudioWorkletNode(audioCtx, 'pcm-capture');
+
+          ws.send(JSON.stringify({ type: 'init', sampleRate: audioCtx.sampleRate }));
+
+          workletNode.port.onmessage = (e) => {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(e.data.pcm);
+            }
+            const pct = Math.min(100, Math.round(e.data.rms * 350));
+            vuEl.style.width = pct + '%';
+          };
+
+          source.connect(gainNode);
+          gainNode.connect(workletNode);
+          setStatus('Live', 'live');
+          infoEl.textContent = `${audioCtx.sampleRate} Hz mono PCM`;
+
+          if (navigator.wakeLock) {
+            try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+          }
+        } catch (err) {
+          infoEl.textContent = err.message || 'Failed to start microphone';
+          stop('Error', 'error');
+        }
+      };
+
+      ws.onerror = () => {
+        if (active) stop('Error', 'error');
+      };
+
+      ws.onclose = () => {
+        if (active) stop('Disconnected', '');
+      };
+    }
+
+    function stop(statusText = 'Idle', statusCls = '') {
+      active = false;
+      toggleBtn.textContent = 'Start Mic';
+      toggleBtn.classList.remove('active');
+      setStatus(statusText, statusCls);
+      vuEl.style.width = '0%';
+
+      if (gainNode) {
+        gainNode.disconnect();
+        gainNode = null;
+      }
+      if (workletNode) {
+        workletNode.disconnect();
+        workletNode = null;
+      }
+      if (mediaStream) {
+        mediaStream.getTracks().forEach((t) => t.stop());
+        mediaStream = null;
+      }
+      if (audioCtx) {
+        audioCtx.close().catch(() => {});
+        audioCtx = null;
+      }
+      if (ws) {
+        ws.onclose = null;
+        ws.close();
+        ws = null;
+      }
+      if (wakeLock) {
+        wakeLock.release().catch(() => {});
+        wakeLock = null;
+      }
+    }
+
+    toggleBtn.addEventListener('click', () => {
+      if (active) stop();
+      else start();
+    });
+  </script>
+</body>
+</html>
