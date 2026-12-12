@@ -309,6 +309,11 @@
         if (typeof ev.data !== 'string') return;
         let msg;
         try { msg = JSON.parse(ev.data); } catch { return; }
+        if (msg.type === 'stop') {
+          infoEl.textContent = msg.reason === 'idle' ? 'Mic stopped after silence' : 'Mic stopped by PC';
+          stop('Idle', '');
+          return;
+        }
         if (msg.type !== 'config') return;
         reconnectDelay = 500;
 

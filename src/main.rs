@@ -40,6 +40,10 @@ struct Cli {
     /// Target jitter buffer size in milliseconds
     #[arg(short, long, default_value_t = 60)]
     buffer_ms: u32,
+
+    /// Seconds of silence before stopping the phone mic (0 disables)
+    #[arg(long, default_value_t = 300)]
+    idle_timeout: u64,
 }
 
 impl From<&Cli> for Config {
@@ -51,6 +55,7 @@ impl From<&Cli> for Config {
             usb: cli.usb,
             gain: cli.gain,
             buffer_ms: cli.buffer_ms,
+            idle_timeout_secs: cli.idle_timeout,
         }
     }
 }
@@ -193,6 +198,10 @@ async fn main() -> Result<()> {
         let _ = qr2term::print_qr(&url);
     }
 
+    if cli.idle_timeout > 0 {
+        println!("Idle auto-stop: {}s", cli.idle_timeout);
+    }
+
     let mut events = engine.events();
     let device_rate = stats.sample_rate;
     let ctrl_c = tokio::signal::ctrl_c();
@@ -212,12 +221,18 @@ async fn main() -> Result<()> {
                             "resampling active"
                         };
                         println!(
-                            "Phone connected ({} Hz -> {} Hz, {mode})",
+                            "[MIC ON] Phone connected ({} Hz -> {} Hz, {mode})",
                             s.client_sample_rate, device_rate
                         );
                     }
                     Ok(Event::PhoneDisconnected) => {
-                        println!("Phone disconnected");
+                        println!("[MIC OFF] Phone disconnected");
+                    }
+                    Ok(Event::IdleStopped) => {
+                        println!(
+                            "\x07[MIC OFF] Mic stopped on phone after {}s of silence (tap Start Mic on phone to resume).",
+                            cli.idle_timeout
+                        );
                     }
                     Ok(Event::Error(msg)) => {
                         eprintln!("Error: {msg}");

@@ -25,6 +25,7 @@ use tokio::task::JoinHandle;
 pub enum Event {
     PhoneConnected,
     PhoneDisconnected,
+    IdleStopped,
     Error(String),
 }
 
@@ -131,6 +132,7 @@ impl PhoneMic {
             active_session: Arc::new(AtomicU64::new(0)),
             meters: audio.meters.clone(),
             events: events_tx.clone(),
+            idle_timeout_secs: config.idle_timeout_secs,
         });
 
         let handle = axum_server::Handle::new();

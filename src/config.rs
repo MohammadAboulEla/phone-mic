@@ -13,6 +13,8 @@ pub struct Config {
     pub gain: f32,
     /// Target jitter buffer size in milliseconds.
     pub buffer_ms: u32,
+    /// Seconds of silence before stopping the phone mic (`0` disables).
+    pub idle_timeout_secs: u64,
 }
 
 impl Default for Config {
@@ -24,6 +26,7 @@ impl Default for Config {
             usb: false,
             gain: 1.0,
             buffer_ms: 60,
+            idle_timeout_secs: 300,
         }
     }
 }

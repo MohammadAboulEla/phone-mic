@@ -10,9 +10,14 @@ use ringbuf::HeapProd;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
+/// RMS threshold above which audio counts as speech (ignoring room/fan noise).
+const IDLE_RMS_THRESHOLD: f32 = 0.02;
+/// Sustained voice duration required to reset the idle timer.
+const IDLE_VOICE_HOLD_MS: u64 = 200;
 
 /// Shared server state passed to HTTP and WebSocket handlers.
 #[derive(Clone)]
@@ -23,6 +28,14 @@ pub struct AppState {
     pub active_session: Arc<AtomicU64>,
     pub meters: Arc<Meters>,
     pub events: broadcast::Sender<Event>,
+    pub idle_timeout_secs: u64,
+}
+
+#[derive(Serialize)]
+struct ServerStopMsg {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    reason: &'static str,
 }
 
 #[derive(Serialize)]
@@ -73,63 +86,101 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let mut resampler = LinearResampler::new(state.device_sample_rate, state.device_sample_rate);
     let mut pcm_buf: Vec<f32> = Vec::with_capacity(1024);
     let mut initialized = false;
+    let mut idle_stopped = false;
+    let mut last_voice = Instant::now();
+    let mut voice_started: Option<Instant> = None;
+    let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
+    idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    while let Some(Ok(msg)) = socket.recv().await {
-        if state.active_session.load(Ordering::SeqCst) != session_id {
-            break;
-        }
-
-        match msg {
-            Message::Text(text) => {
-                if let Ok(init) = serde_json::from_str::<ClientInitMsg>(&text) {
-                    if init.msg_type == "init" && init.sample_rate > 0 {
-                        resampler =
-                            LinearResampler::new(init.sample_rate, state.device_sample_rate);
-                        state
-                            .meters
-                            .client_sample_rate
-                            .store(init.sample_rate, Ordering::Relaxed);
-                        state.meters.connected.store(true, Ordering::Relaxed);
-                        initialized = true;
-                        let _ = state.events.send(Event::PhoneConnected);
-                    }
-                }
-            }
-            Message::Binary(bytes) => {
-                pcm_buf.clear();
-                let mut sum_sq = 0.0f32;
-                for chunk in bytes.as_chunks::<2>().0 {
-                    let sample = i16::from_le_bytes(*chunk) as f32 / 32768.0;
-                    sum_sq += sample * sample;
-                    pcm_buf.push(sample);
-                }
-                let rms = if pcm_buf.is_empty() {
-                    0.0
-                } else {
-                    (sum_sq / pcm_buf.len() as f32).sqrt()
+    loop {
+        tokio::select! {
+            maybe_msg = socket.recv() => {
+                let Some(Ok(msg)) = maybe_msg else {
+                    break;
                 };
-                state
-                    .meters
-                    .input_level_bits
-                    .store(rms.to_bits(), Ordering::Relaxed);
+                if state.active_session.load(Ordering::SeqCst) != session_id {
+                    break;
+                }
 
-                if let Ok(mut prod) = state.producer.lock() {
-                    let dropped =
-                        resampler.push_resampled(&pcm_buf, &mut prod, state.max_buffered_samples);
-                    state
-                        .meters
-                        .buffered_samples
-                        .store(prod.occupied_len(), Ordering::Relaxed);
-                    if dropped > 0 {
+                match msg {
+                    Message::Text(text) => {
+                        if let Ok(init) = serde_json::from_str::<ClientInitMsg>(&text) {
+                            if init.msg_type == "init" && init.sample_rate > 0 {
+                                resampler =
+                                    LinearResampler::new(init.sample_rate, state.device_sample_rate);
+                                state
+                                    .meters
+                                    .client_sample_rate
+                                    .store(init.sample_rate, Ordering::Relaxed);
+                                state.meters.connected.store(true, Ordering::Relaxed);
+                                last_voice = Instant::now();
+                                voice_started = None;
+                                initialized = true;
+                                let _ = state.events.send(Event::PhoneConnected);
+                            }
+                        }
+                    }
+                    Message::Binary(bytes) => {
+                        pcm_buf.clear();
+                        let mut sum_sq = 0.0f32;
+                        for chunk in bytes.as_chunks::<2>().0 {
+                            let sample = i16::from_le_bytes(*chunk) as f32 / 32768.0;
+                            sum_sq += sample * sample;
+                            pcm_buf.push(sample);
+                        }
+                        let rms = if pcm_buf.is_empty() {
+                            0.0
+                        } else {
+                            (sum_sq / pcm_buf.len() as f32).sqrt()
+                        };
+                        if rms >= IDLE_RMS_THRESHOLD {
+                            let start = voice_started.get_or_insert_with(Instant::now);
+                            if start.elapsed() >= Duration::from_millis(IDLE_VOICE_HOLD_MS) {
+                                last_voice = Instant::now();
+                            }
+                        } else {
+                            voice_started = None;
+                        }
                         state
                             .meters
-                            .dropped_samples
-                            .fetch_add(dropped, Ordering::Relaxed);
+                            .input_level_bits
+                            .store(rms.to_bits(), Ordering::Relaxed);
+
+                        if let Ok(mut prod) = state.producer.lock() {
+                            let dropped = resampler.push_resampled(
+                                &pcm_buf,
+                                &mut prod,
+                                state.max_buffered_samples,
+                            );
+                            state
+                                .meters
+                                .buffered_samples
+                                .store(prod.occupied_len(), Ordering::Relaxed);
+                            if dropped > 0 {
+                                state
+                                    .meters
+                                    .dropped_samples
+                                    .fetch_add(dropped, Ordering::Relaxed);
+                            }
+                        }
                     }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
             }
-            Message::Close(_) => break,
-            _ => {}
+            _ = idle_tick.tick(), if state.idle_timeout_secs > 0 && initialized => {
+                if last_voice.elapsed() >= Duration::from_secs(state.idle_timeout_secs) {
+                    if let Ok(json) = serde_json::to_string(&ServerStopMsg {
+                        msg_type: "stop",
+                        reason: "idle",
+                    }) {
+                        let _ = socket.send(Message::Text(json)).await;
+                    }
+                    idle_stopped = true;
+                    let _ = state.events.send(Event::IdleStopped);
+                    break;
+                }
+            }
         }
     }
 
@@ -137,7 +188,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         state.meters.connected.store(false, Ordering::Relaxed);
         state.meters.input_level_bits.store(0, Ordering::Relaxed);
         state.meters.client_sample_rate.store(0, Ordering::Relaxed);
-        if initialized {
+        if initialized && !idle_stopped {
             let _ = state.events.send(Event::PhoneDisconnected);
         }
     }
