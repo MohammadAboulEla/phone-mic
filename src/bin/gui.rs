@@ -5,16 +5,92 @@ use phone_mic::{
     is_virtual_device_name, list_output_devices, platform, Config, Event, PhoneMic, Stats,
 };
 use qrcode::{Color as QrColor, EcLevel, QrCode};
-use std::path::Path;
-use std::sync::mpsc;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use tokio::sync::broadcast;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Mode {
     WifiHttps,
     Usb,
     Http,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct GuiPrefs {
+    device: Option<String>,
+    mode: Mode,
+    port: u16,
+    gain: f32,
+    buffer_ms: u32,
+    idle_timeout_secs: u64,
+    minimize_to_tray: bool,
+    start_minimized: bool,
+}
+
+impl Default for GuiPrefs {
+    fn default() -> Self {
+        let cfg = Config::default();
+        Self {
+            device: cfg.device,
+            mode: Mode::WifiHttps,
+            port: cfg.port,
+            gain: cfg.gain,
+            buffer_ms: cfg.buffer_ms,
+            idle_timeout_secs: cfg.idle_timeout_secs,
+            minimize_to_tray: false,
+            start_minimized: false,
+        }
+    }
+}
+
+impl GuiPrefs {
+    fn path() -> Option<PathBuf> {
+        std::env::var_os("LOCALAPPDATA").map(|base| {
+            PathBuf::from(base)
+                .join("phone-mic")
+                .join("gui-settings.json")
+        })
+    }
+
+    fn load() -> Self {
+        let Some(path) = Self::path() else {
+            return Self::default();
+        };
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        let Some(path) = Self::path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(path, json);
+        }
+    }
+
+    fn to_config(&self) -> Config {
+        Config {
+            device: self.device.clone(),
+            port: self.port,
+            http: self.mode == Mode::Http,
+            usb: self.mode == Mode::Usb,
+            gain: self.gain,
+            buffer_ms: self.buffer_ms,
+            idle_timeout_secs: self.idle_timeout_secs,
+        }
+    }
 }
 
 enum StatusKind {
@@ -26,10 +102,8 @@ enum StatusKind {
 
 struct PhoneMicApp {
     rt: tokio::runtime::Runtime,
-    config: Config,
-    mode: Mode,
+    prefs: GuiPrefs,
     devices: Vec<String>,
-    selected_device: Option<String>,
     engine: Option<PhoneMic>,
     events: Option<broadcast::Receiver<Event>>,
     qr_texture: Option<egui::TextureHandle>,
@@ -37,20 +111,30 @@ struct PhoneMicApp {
     status_msg: String,
     routing_warnings: Vec<String>,
     setup_rx: Option<mpsc::Receiver<String>>,
+    quitting: Arc<AtomicBool>,
+    #[cfg(windows)]
+    _tray: Option<tray_icon::TrayIcon>,
 }
 
 impl PhoneMicApp {
-    fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, prefs: GuiPrefs) -> Self {
         let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
         let devices = list_output_devices().unwrap_or_default();
         let routing_warnings = check_routing_warnings();
+        let quitting = Arc::new(AtomicBool::new(false));
+        #[cfg(windows)]
+        let tray = setup_tray(&cc.egui_ctx, &quitting);
+        #[cfg(not(windows))]
+        let _ = cc;
+        if prefs.start_minimized && !prefs.minimize_to_tray {
+            cc.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
 
         Self {
             rt,
-            config: Config::default(),
-            mode: Mode::WifiHttps,
+            prefs,
             devices,
-            selected_device: None,
             engine: None,
             events: None,
             qr_texture: None,
@@ -58,6 +142,9 @@ impl PhoneMicApp {
             status_msg: "Ready".to_string(),
             routing_warnings,
             setup_rx: None,
+            quitting,
+            #[cfg(windows)]
+            _tray: tray,
         }
     }
 
@@ -67,24 +154,20 @@ impl PhoneMicApp {
     }
 
     fn start_engine(&mut self, ctx: &egui::Context) {
-        let mut cfg = self.config.clone();
-        cfg.device = self.selected_device.clone();
-        cfg.usb = self.mode == Mode::Usb;
-        cfg.http = self.mode == Mode::Http;
-
+        let cfg = self.prefs.to_config();
         match self.rt.block_on(PhoneMic::start(cfg)) {
             Ok(engine) => {
                 let events = engine.events();
                 let url = engine.url();
                 let dev_name = engine.device_name().to_string();
-                self.qr_texture = if self.mode == Mode::WifiHttps {
+                self.qr_texture = if self.prefs.mode == Mode::WifiHttps {
                     build_qr_texture(ctx, &url)
                 } else {
                     None
                 };
                 self.status_kind = StatusKind::Waiting;
                 self.status_msg =
-                    if self.selected_device.is_none() && !is_virtual_device_name(&dev_name) {
+                    if self.prefs.device.is_none() && !is_virtual_device_name(&dev_name) {
                         format!("Listening on {url} (warning: fell back to '{dev_name}')")
                     } else {
                         format!("Listening on {url} -> {dev_name}")
@@ -114,7 +197,6 @@ impl PhoneMicApp {
         let Some(rx) = self.events.as_mut() else {
             return;
         };
-        let mut idle_stopped = false;
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 Event::PhoneConnected => {
@@ -128,17 +210,12 @@ impl PhoneMicApp {
                 Event::IdleStopped => {
                     self.status_kind = StatusKind::Waiting;
                     self.status_msg = "Mic stopped on phone after silence".to_string();
-                    idle_stopped = true;
                 }
                 Event::Error(msg) => {
                     self.status_kind = StatusKind::Error;
                     self.status_msg = format!("Error: {msg}");
                 }
             }
-        }
-        if idle_stopped {
-            // Engine stays running so the user can tap Start Mic again on the phone.
-            self.status_kind = StatusKind::Waiting;
         }
     }
 
@@ -165,10 +242,26 @@ impl PhoneMicApp {
             let _ = tx.send(msg);
         });
     }
+
+    fn handle_tray_window_state(&self, ctx: &egui::Context) {
+        if !self.prefs.minimize_to_tray {
+            return;
+        }
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested && !self.quitting.load(Ordering::SeqCst) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        if ctx.input(|i| i.viewport().minimized == Some(true)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+    }
 }
 
 impl eframe::App for PhoneMicApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_tray_window_state(ctx);
         self.poll_events();
         self.poll_setup();
 
@@ -178,6 +271,7 @@ impl eframe::App for PhoneMicApp {
 
         let running = self.engine.is_some();
         let stats: Option<Stats> = self.engine.as_ref().map(PhoneMic::stats);
+        let mut prefs_changed = false;
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -256,13 +350,14 @@ impl eframe::App for PhoneMicApp {
             ui.horizontal(|ui| {
                 ui.label("Gain");
                 let resp = ui.add(
-                    egui::Slider::new(&mut self.config.gain, 0.5..=5.0)
+                    egui::Slider::new(&mut self.prefs.gain, 0.5..=5.0)
                         .step_by(0.1)
                         .suffix("x"),
                 );
                 if resp.changed() {
+                    prefs_changed = true;
                     if let Some(engine) = self.engine.as_ref() {
-                        engine.set_gain(self.config.gain);
+                        engine.set_gain(self.prefs.gain);
                     }
                 }
             });
@@ -271,24 +366,35 @@ impl eframe::App for PhoneMicApp {
                 ui.horizontal(|ui| {
                     ui.label("Device");
                     let current = self
-                        .selected_device
+                        .prefs
+                        .device
                         .as_deref()
                         .unwrap_or("Auto (Virtual Cable)");
                     egui::ComboBox::from_id_salt("device_combo")
                         .selected_text(current)
                         .width(230.0)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.selected_device,
-                                None,
-                                "Auto (Virtual Cable)",
-                            );
+                            if ui
+                                .selectable_value(
+                                    &mut self.prefs.device,
+                                    None,
+                                    "Auto (Virtual Cable)",
+                                )
+                                .changed()
+                            {
+                                prefs_changed = true;
+                            }
                             for dev in &self.devices {
-                                ui.selectable_value(
-                                    &mut self.selected_device,
-                                    Some(dev.clone()),
-                                    dev,
-                                );
+                                if ui
+                                    .selectable_value(
+                                        &mut self.prefs.device,
+                                        Some(dev.clone()),
+                                        dev,
+                                    )
+                                    .changed()
+                                {
+                                    prefs_changed = true;
+                                }
                             }
                         });
                     if ui.button("Refresh").clicked() {
@@ -298,32 +404,53 @@ impl eframe::App for PhoneMicApp {
 
                 ui.horizontal(|ui| {
                     ui.label("Mode");
-                    ui.radio_value(&mut self.mode, Mode::WifiHttps, "Wi-Fi (HTTPS)");
-                    ui.radio_value(&mut self.mode, Mode::Usb, "USB (adb)");
-                    ui.radio_value(&mut self.mode, Mode::Http, "HTTP");
+                    prefs_changed |= ui
+                        .radio_value(&mut self.prefs.mode, Mode::WifiHttps, "Wi-Fi (HTTPS)")
+                        .changed();
+                    prefs_changed |= ui
+                        .radio_value(&mut self.prefs.mode, Mode::Usb, "USB (adb)")
+                        .changed();
+                    prefs_changed |= ui
+                        .radio_value(&mut self.prefs.mode, Mode::Http, "HTTP")
+                        .changed();
                 });
 
                 ui.horizontal(|ui| {
                     ui.label("Port");
-                    ui.add(egui::DragValue::new(&mut self.config.port).range(1..=65535));
+                    prefs_changed |= ui
+                        .add(egui::DragValue::new(&mut self.prefs.port).range(1..=65535))
+                        .changed();
                     ui.separator();
                     ui.label("Buffer");
-                    ui.add(
-                        egui::DragValue::new(&mut self.config.buffer_ms)
-                            .range(20..=250)
-                            .suffix(" ms"),
-                    );
+                    prefs_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut self.prefs.buffer_ms)
+                                .range(20..=250)
+                                .suffix(" ms"),
+                        )
+                        .changed();
                     ui.separator();
                     ui.label("Idle");
-                    ui.add(
-                        egui::DragValue::new(&mut self.config.idle_timeout_secs)
-                            .range(0..=3600)
-                            .suffix(" s"),
-                    );
+                    prefs_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut self.prefs.idle_timeout_secs)
+                                .range(0..=3600)
+                                .suffix(" s"),
+                        )
+                        .changed();
                 });
             });
 
-            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                prefs_changed |= ui
+                    .checkbox(&mut self.prefs.minimize_to_tray, "Minimize to tray")
+                    .changed();
+                prefs_changed |= ui
+                    .checkbox(&mut self.prefs.start_minimized, "Start minimized")
+                    .changed();
+            });
+
+            ui.add_space(6.0);
             ui.separator();
             ui.add_space(4.0);
 
@@ -346,11 +473,100 @@ impl eframe::App for PhoneMicApp {
             ui.separator();
             ui.label(egui::RichText::new(&self.status_msg).small());
         });
+
+        if prefs_changed {
+            self.prefs.save();
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.prefs.save();
         self.stop_engine();
     }
+}
+
+#[cfg(windows)]
+fn setup_tray(ctx: &egui::Context, quitting: &Arc<AtomicBool>) -> Option<tray_icon::TrayIcon> {
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let menu = Menu::new();
+    let show_item = MenuItem::new("Show", true, None);
+    let quit_item = MenuItem::new("Quit", true, None);
+    let show_id = show_item.id().clone();
+    let quit_id = quit_item.id().clone();
+    let _ = menu.append(&show_item);
+    let _ = menu.append(&quit_item);
+
+    let icon = Icon::from_rgba(build_app_icon_rgba(), 32, 32).ok()?;
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("Phone Mic")
+        .with_icon(icon)
+        .build()
+        .ok()?;
+
+    let click_ctx = ctx.clone();
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        }
+        | TrayIconEvent::DoubleClick {
+            button: MouseButton::Left,
+            ..
+        } = event
+        {
+            restore_window(&click_ctx);
+        }
+    }));
+
+    let menu_ctx = ctx.clone();
+    let quit_flag = quitting.clone();
+    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        if event.id == show_id {
+            restore_window(&menu_ctx);
+        } else if event.id == quit_id {
+            quit_flag.store(true, Ordering::SeqCst);
+            menu_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            menu_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            menu_ctx.request_repaint();
+        }
+    }));
+
+    Some(tray)
+}
+
+#[cfg(windows)]
+fn restore_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    ctx.request_repaint();
+}
+
+fn build_app_icon_rgba() -> Vec<u8> {
+    let size = 32usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    let center = 15.5f32;
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = (y * size + x) * 4;
+            if dist <= 14.5 {
+                // Dark slate circle with a green center indicator.
+                if dist <= 6.5 {
+                    rgba[idx..idx + 4].copy_from_slice(&[34, 197, 94, 255]);
+                } else {
+                    rgba[idx..idx + 4].copy_from_slice(&[30, 41, 59, 255]);
+                }
+            }
+        }
+    }
+    rgba
 }
 
 fn draw_vu_meter(ui: &mut egui::Ui, rms: f32) {
@@ -456,15 +672,28 @@ fn run_vb_cable_setup() -> String {
 }
 
 fn main() -> eframe::Result<()> {
+    let prefs = GuiPrefs::load();
+    let icon = egui::IconData {
+        rgba: build_app_icon_rgba(),
+        width: 32,
+        height: 32,
+    };
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_icon(Arc::new(icon))
+        .with_inner_size([400.0, 590.0])
+        .with_min_inner_size([360.0, 460.0]);
+    if prefs.start_minimized && prefs.minimize_to_tray {
+        viewport = viewport.with_visible(false);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([400.0, 560.0])
-            .with_min_inner_size([360.0, 440.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
         "Phone Mic",
         options,
-        Box::new(|cc| Ok(Box::new(PhoneMicApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(PhoneMicApp::new(cc, prefs)))),
     )
 }
