@@ -171,6 +171,10 @@
         <span>Echo Cancellation</span>
         <input id="aec" type="checkbox" />
       </label>
+      <label>
+        <span>Keep Screen Awake</span>
+        <input id="keepAwake" type="checkbox" />
+      </label>
     </div>
 
     <div id="info" class="info"></div>
@@ -215,6 +219,7 @@
     const nsEl = document.getElementById('ns');
     const agcEl = document.getElementById('agc');
     const aecEl = document.getElementById('aec');
+    const keepAwakeEl = document.getElementById('keepAwake');
     const boostEl = document.getElementById('boost');
     const boostValEl = document.getElementById('boostVal');
 
@@ -240,8 +245,29 @@
         const clamped = Math.min(5.0, Math.max(0.5, savedBoost));
         boostEl.value = clamped.toFixed(1);
       }
+      keepAwakeEl.checked = localStorage.getItem('phone-mic-keep-awake') === '1';
     } catch {}
     boostValEl.textContent = getBoostValue().toFixed(1) + 'x';
+
+    async function syncWakeLock() {
+      if (active && keepAwakeEl.checked) {
+        if (navigator.wakeLock && !wakeLock) {
+          try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+        }
+      } else if (wakeLock) {
+        wakeLock.release().catch(() => {});
+        wakeLock = null;
+      }
+    }
+
+    keepAwakeEl.addEventListener('change', () => {
+      try { localStorage.setItem('phone-mic-keep-awake', keepAwakeEl.checked ? '1' : '0'); } catch {}
+      syncWakeLock();
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') syncWakeLock();
+    });
 
     boostEl.addEventListener('input', () => {
       const val = getBoostValue();
@@ -340,9 +366,7 @@
           setStatus('Live', 'live');
           infoEl.textContent = `${audioCtx.sampleRate} Hz mono PCM`;
 
-          if (navigator.wakeLock && !wakeLock) {
-            try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
-          }
+          await syncWakeLock();
         } catch (err) {
           infoEl.textContent = err.message || 'Failed to start microphone';
           stop('Error', 'error');
