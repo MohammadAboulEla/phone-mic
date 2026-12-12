@@ -2855,6 +2855,7 @@ dependencies = [
  "local-ip-address",
  "qr2term",
  "qrcode",
+ "raw-window-handle",
  "rcgen",
  "ringbuf",
  "serde",

@@ -123,7 +123,9 @@ impl PhoneMicApp {
         let routing_warnings = check_routing_warnings();
         let quitting = Arc::new(AtomicBool::new(false));
         #[cfg(windows)]
-        let tray = setup_tray(&cc.egui_ctx, &quitting);
+        let hwnd = extract_hwnd(cc);
+        #[cfg(windows)]
+        let tray = setup_tray(&cc.egui_ctx, hwnd, &quitting);
         #[cfg(not(windows))]
         let _ = cc;
         if prefs.start_minimized && !prefs.minimize_to_tray {
@@ -486,9 +488,25 @@ impl eframe::App for PhoneMicApp {
 }
 
 #[cfg(windows)]
-fn setup_tray(ctx: &egui::Context, quitting: &Arc<AtomicBool>) -> Option<tray_icon::TrayIcon> {
+fn extract_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = cc.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn setup_tray(
+    ctx: &egui::Context,
+    hwnd: Option<isize>,
+    quitting: &Arc<AtomicBool>,
+) -> Option<tray_icon::TrayIcon> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, ShowWindow, SW_SHOW, WM_CLOSE};
 
     let menu = Menu::new();
     let show_item = MenuItem::new("Show", true, None);
@@ -518,7 +536,7 @@ fn setup_tray(ctx: &egui::Context, quitting: &Arc<AtomicBool>) -> Option<tray_ic
             ..
         } = event
         {
-            restore_window(&click_ctx);
+            restore_window(&click_ctx, hwnd);
         }
     }));
 
@@ -526,9 +544,15 @@ fn setup_tray(ctx: &egui::Context, quitting: &Arc<AtomicBool>) -> Option<tray_ic
     let quit_flag = quitting.clone();
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         if event.id == show_id {
-            restore_window(&menu_ctx);
+            restore_window(&menu_ctx, hwnd);
         } else if event.id == quit_id {
             quit_flag.store(true, Ordering::SeqCst);
+            if let Some(h) = hwnd {
+                unsafe {
+                    let _ = ShowWindow(HWND(h), SW_SHOW);
+                    let _ = PostMessageW(HWND(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
             menu_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             menu_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             menu_ctx.request_repaint();
@@ -539,7 +563,19 @@ fn setup_tray(ctx: &egui::Context, quitting: &Arc<AtomicBool>) -> Option<tray_ic
 }
 
 #[cfg(windows)]
-fn restore_window(ctx: &egui::Context) {
+fn restore_window(ctx: &egui::Context, hwnd: Option<isize>) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    if let Some(h) = hwnd {
+        unsafe {
+            let _ = ShowWindow(HWND(h), SW_RESTORE);
+            let _ = ShowWindow(HWND(h), SW_SHOW);
+            let _ = SetForegroundWindow(HWND(h));
+        }
+    }
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
