@@ -335,6 +335,11 @@
             },
             video: false,
           });
+          mediaStream.getAudioTracks().forEach((t) => {
+            t.onended = () => {
+              if (active) stop('Idle', '');
+            };
+          });
 
           audioCtx = new AudioContext({ sampleRate: msg.sampleRate || 48000 });
           if (audioCtx.state === 'suspended') await audioCtx.resume();
@@ -381,9 +386,14 @@
       // onerror is always followed by onclose; reconnect is scheduled from onclose only.
       socket.onerror = () => {};
 
-      socket.onclose = () => {
+      socket.onclose = (ev) => {
         if (ws !== socket || !active) return;
         ws = null;
+        if (ev.code === 4000 || ev.reason === 'idle') {
+          infoEl.textContent = 'Mic stopped after silence';
+          stop('Idle', '');
+          return;
+        }
         scheduleReconnect();
       };
     }

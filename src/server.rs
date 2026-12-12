@@ -1,13 +1,15 @@
 use crate::audio::{LinearResampler, Meters};
 use crate::Event;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
+use axum::http::header;
 use axum::response::{Html, IntoResponse};
 use axum::routing::get;
 use axum::Router;
 use ringbuf::traits::Observer;
 use ringbuf::HeapProd;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -62,8 +64,8 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn index_handler() -> Html<&'static str> {
-    Html(INDEX_HTML)
+async fn index_handler() -> impl IntoResponse {
+    ([(header::CACHE_CONTROL, "no-store")], Html(INDEX_HTML))
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
@@ -176,6 +178,12 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                     }) {
                         let _ = socket.send(Message::Text(json)).await;
                     }
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code: 4000,
+                            reason: Cow::Borrowed("idle"),
+                        })))
+                        .await;
                     idle_stopped = true;
                     let _ = state.events.send(Event::IdleStopped);
                     break;
