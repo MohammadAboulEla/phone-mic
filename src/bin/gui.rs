@@ -112,6 +112,9 @@ struct PhoneMicApp {
     routing_warnings: Vec<String>,
     setup_rx: Option<mpsc::Receiver<String>>,
     quitting: Arc<AtomicBool>,
+    was_minimized: bool,
+    #[cfg(windows)]
+    hwnd: Option<isize>,
     #[cfg(windows)]
     _tray: Option<tray_icon::TrayIcon>,
 }
@@ -145,6 +148,9 @@ impl PhoneMicApp {
             routing_warnings,
             setup_rx: None,
             quitting,
+            was_minimized: false,
+            #[cfg(windows)]
+            hwnd,
             #[cfg(windows)]
             _tray: tray,
         }
@@ -245,19 +251,46 @@ impl PhoneMicApp {
         });
     }
 
-    fn handle_tray_window_state(&self, ctx: &egui::Context) {
+    fn handle_tray_window_state(&mut self, ctx: &egui::Context) {
         if !self.prefs.minimize_to_tray {
+            self.was_minimized = false;
             return;
         }
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if close_requested && !self.quitting.load(Ordering::SeqCst) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            #[cfg(windows)]
+            if let Some(h) = self.hwnd {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+                unsafe {
+                    let _ = ShowWindow(HWND(h), SW_HIDE);
+                }
+            }
         }
-        if ctx.input(|i| i.viewport().minimized == Some(true)) {
+
+        #[cfg(windows)]
+        let is_minimized = self.hwnd.is_some_and(|h| {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+            unsafe { IsIconic(HWND(h)).as_bool() }
+        });
+        #[cfg(not(windows))]
+        let is_minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+
+        if is_minimized && !self.was_minimized {
+            #[cfg(windows)]
+            if let Some(h) = self.hwnd {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+                unsafe {
+                    let _ = ShowWindow(HWND(h), SW_HIDE);
+                }
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         }
+        self.was_minimized = is_minimized;
     }
 }
 
@@ -566,13 +599,17 @@ fn setup_tray(
 fn restore_window(ctx: &egui::Context, hwnd: Option<isize>) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        BringWindowToTop, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
 
     if let Some(h) = hwnd {
         unsafe {
-            let _ = ShowWindow(HWND(h), SW_RESTORE);
-            let _ = ShowWindow(HWND(h), SW_SHOW);
+            if IsIconic(HWND(h)).as_bool() {
+                let _ = ShowWindow(HWND(h), SW_RESTORE);
+            } else {
+                let _ = ShowWindow(HWND(h), SW_SHOW);
+            }
+            let _ = BringWindowToTop(HWND(h));
             let _ = SetForegroundWindow(HWND(h));
         }
     }
