@@ -17,9 +17,11 @@ use tokio::sync::broadcast;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 /// RMS threshold above which audio counts as speech (ignoring room/fan noise).
-const IDLE_RMS_THRESHOLD: f32 = 0.02;
-/// Sustained voice duration required to reset the idle timer.
-const IDLE_VOICE_HOLD_MS: u64 = 200;
+const IDLE_RMS_THRESHOLD: f32 = 0.015;
+/// Active frames (~50 ms at 10 ms/frame) required to reset the idle timer.
+const IDLE_VOICE_FRAMES: u32 = 5;
+/// Silence gap tolerated between active frames before resetting the frame counter.
+const IDLE_VOICE_GAP_MS: u64 = 150;
 
 /// Shared server state passed to HTTP and WebSocket handlers.
 #[derive(Clone)]
@@ -90,7 +92,8 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let mut initialized = false;
     let mut idle_stopped = false;
     let mut last_voice = Instant::now();
-    let mut voice_started: Option<Instant> = None;
+    let mut voice_frames: u32 = 0;
+    let mut last_loud_frame: Option<Instant> = None;
     let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
     idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -116,7 +119,8 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                                     .store(init.sample_rate, Ordering::Relaxed);
                                 state.meters.connected.store(true, Ordering::Relaxed);
                                 last_voice = Instant::now();
-                                voice_started = None;
+                                voice_frames = 0;
+                                last_loud_frame = None;
                                 initialized = true;
                                 let _ = state.events.send(Event::PhoneConnected);
                             }
@@ -135,13 +139,19 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                         } else {
                             (sum_sq / pcm_buf.len() as f32).sqrt()
                         };
+                        let now = Instant::now();
                         if rms >= IDLE_RMS_THRESHOLD {
-                            let start = voice_started.get_or_insert_with(Instant::now);
-                            if start.elapsed() >= Duration::from_millis(IDLE_VOICE_HOLD_MS) {
-                                last_voice = Instant::now();
+                            voice_frames = voice_frames.saturating_add(1);
+                            last_loud_frame = Some(now);
+                            if voice_frames >= IDLE_VOICE_FRAMES {
+                                last_voice = now;
+                                voice_frames = 0;
                             }
-                        } else {
-                            voice_started = None;
+                        } else if last_loud_frame.is_some_and(|t| {
+                            now.duration_since(t) >= Duration::from_millis(IDLE_VOICE_GAP_MS)
+                        }) {
+                            voice_frames = 0;
+                            last_loud_frame = None;
                         }
                         state
                             .meters

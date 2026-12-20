@@ -251,8 +251,14 @@
 
     async function syncWakeLock() {
       if (active && keepAwakeEl.checked) {
-        if (navigator.wakeLock && !wakeLock) {
-          try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+        if (navigator.wakeLock && (!wakeLock || wakeLock.released)) {
+          try {
+            const lock = await navigator.wakeLock.request('screen');
+            lock.addEventListener('release', () => {
+              if (wakeLock === lock) wakeLock = null;
+            });
+            wakeLock = lock;
+          } catch {}
         }
       } else if (wakeLock) {
         wakeLock.release().catch(() => {});
@@ -296,6 +302,7 @@
       setStatus('Connecting', 'connecting');
       infoEl.textContent = '';
       reconnectDelay = 500;
+      syncWakeLock();
       connect();
     }
 
@@ -321,6 +328,7 @@
         if (audioCtx && audioCtx.sampleRate === (msg.sampleRate || 48000)) {
           socket.send(JSON.stringify({ type: 'init', sampleRate: audioCtx.sampleRate }));
           setStatus('Live', 'live');
+          syncWakeLock();
           return;
         }
         teardownAudio();

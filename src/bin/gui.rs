@@ -28,6 +28,7 @@ struct GuiPrefs {
     port: u16,
     gain: f32,
     buffer_ms: u32,
+    idle_auto_stop: bool,
     idle_timeout_secs: u64,
     minimize_to_tray: bool,
     start_minimized: bool,
@@ -42,7 +43,8 @@ impl Default for GuiPrefs {
             port: cfg.port,
             gain: cfg.gain,
             buffer_ms: cfg.buffer_ms,
-            idle_timeout_secs: cfg.idle_timeout_secs,
+            idle_auto_stop: cfg.idle_timeout_secs > 0,
+            idle_timeout_secs: cfg.idle_timeout_secs.max(10),
             minimize_to_tray: false,
             start_minimized: false,
         }
@@ -62,10 +64,15 @@ impl GuiPrefs {
         let Some(path) = Self::path() else {
             return Self::default();
         };
-        fs::read_to_string(path)
+        let mut prefs: Self = fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if prefs.idle_timeout_secs == 0 {
+            prefs.idle_auto_stop = false;
+            prefs.idle_timeout_secs = 300;
+        }
+        prefs
     }
 
     fn save(&self) {
@@ -88,7 +95,11 @@ impl GuiPrefs {
             usb: self.mode == Mode::Usb,
             gain: self.gain,
             buffer_ms: self.buffer_ms,
-            idle_timeout_secs: self.idle_timeout_secs,
+            idle_timeout_secs: if self.idle_auto_stop {
+                self.idle_timeout_secs.max(10)
+            } else {
+                0
+            },
         }
     }
 }
@@ -464,12 +475,17 @@ impl eframe::App for PhoneMicApp {
                                 .suffix(" ms"),
                         )
                         .changed();
-                    ui.separator();
-                    ui.label("Idle");
+                });
+
+                ui.horizontal(|ui| {
                     prefs_changed |= ui
-                        .add(
+                        .checkbox(&mut self.prefs.idle_auto_stop, "Idle auto-stop")
+                        .changed();
+                    prefs_changed |= ui
+                        .add_enabled(
+                            self.prefs.idle_auto_stop,
                             egui::DragValue::new(&mut self.prefs.idle_timeout_secs)
-                                .range(0..=3600)
+                                .range(10..=3600)
                                 .suffix(" s"),
                         )
                         .changed();
