@@ -32,7 +32,7 @@ pub struct AppState {
     pub active_session: Arc<AtomicU64>,
     pub meters: Arc<Meters>,
     pub events: broadcast::Sender<Event>,
-    pub idle_timeout_secs: u64,
+    pub idle_timeout_secs: Arc<AtomicU64>,
 }
 
 #[derive(Serialize)]
@@ -94,6 +94,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let mut last_voice = Instant::now();
     let mut voice_frames: u32 = 0;
     let mut last_loud_frame: Option<Instant> = None;
+    let mut prev_timeout = state.idle_timeout_secs.load(Ordering::Relaxed);
     let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
     idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -180,8 +181,13 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                     _ => {}
                 }
             }
-            _ = idle_tick.tick(), if state.idle_timeout_secs > 0 && initialized => {
-                if last_voice.elapsed() >= Duration::from_secs(state.idle_timeout_secs) {
+            _ = idle_tick.tick(), if initialized => {
+                let timeout = state.idle_timeout_secs.load(Ordering::Relaxed);
+                if timeout > 0 && prev_timeout == 0 {
+                    last_voice = Instant::now();
+                }
+                prev_timeout = timeout;
+                if timeout > 0 && last_voice.elapsed() >= Duration::from_secs(timeout) {
                     if let Ok(json) = serde_json::to_string(&ServerStopMsg {
                         msg_type: "stop",
                         reason: "idle",

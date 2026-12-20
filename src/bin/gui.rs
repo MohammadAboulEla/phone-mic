@@ -476,20 +476,31 @@ impl eframe::App for PhoneMicApp {
                         )
                         .changed();
                 });
+            });
 
-                ui.horizontal(|ui| {
-                    prefs_changed |= ui
-                        .checkbox(&mut self.prefs.idle_auto_stop, "Idle auto-stop")
-                        .changed();
-                    prefs_changed |= ui
-                        .add_enabled(
-                            self.prefs.idle_auto_stop,
-                            egui::DragValue::new(&mut self.prefs.idle_timeout_secs)
-                                .range(10..=3600)
-                                .suffix(" s"),
-                        )
-                        .changed();
-                });
+            ui.horizontal(|ui| {
+                let mut idle_changed = ui
+                    .checkbox(&mut self.prefs.idle_auto_stop, "Idle auto-stop")
+                    .changed();
+                idle_changed |= ui
+                    .add_enabled(
+                        self.prefs.idle_auto_stop,
+                        egui::DragValue::new(&mut self.prefs.idle_timeout_secs)
+                            .range(10..=3600)
+                            .suffix(" s"),
+                    )
+                    .changed();
+                if idle_changed {
+                    prefs_changed = true;
+                    if let Some(engine) = self.engine.as_ref() {
+                        let secs = if self.prefs.idle_auto_stop {
+                            self.prefs.idle_timeout_secs.max(10)
+                        } else {
+                            0
+                        };
+                        engine.set_idle_timeout_secs(secs);
+                    }
+                }
             });
 
             ui.horizontal(|ui| {

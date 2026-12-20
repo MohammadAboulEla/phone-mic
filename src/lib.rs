@@ -51,6 +51,7 @@ pub struct PhoneMic {
     port: u16,
     audio: AudioSession,
     meters: Arc<Meters>,
+    idle_timeout_secs: Arc<AtomicU64>,
     handle: axum_server::Handle,
     server_task: Option<JoinHandle<()>>,
     events_tx: broadcast::Sender<Event>,
@@ -84,7 +85,8 @@ impl PhoneMic {
             run_adb_reverse(&port_arg).await?;
         }
 
-        let startup = Self::start_server(&config, &audio, &events_tx).await;
+        let idle_timeout_secs = Arc::new(AtomicU64::new(config.idle_timeout_secs));
+        let startup = Self::start_server(&config, &audio, &events_tx, &idle_timeout_secs).await;
         let (url, handle, server_task) = match startup {
             Ok(v) => v,
             Err(err) => {
@@ -102,6 +104,7 @@ impl PhoneMic {
             port: config.port,
             audio,
             meters,
+            idle_timeout_secs,
             handle,
             server_task: Some(server_task),
             events_tx,
@@ -112,6 +115,7 @@ impl PhoneMic {
         config: &Config,
         audio: &AudioSession,
         events_tx: &broadcast::Sender<Event>,
+        idle_timeout_secs: &Arc<AtomicU64>,
     ) -> Result<(String, axum_server::Handle, JoinHandle<()>)> {
         let bind_ip = if config.usb {
             [127, 0, 0, 1]
@@ -132,7 +136,7 @@ impl PhoneMic {
             active_session: Arc::new(AtomicU64::new(0)),
             meters: audio.meters.clone(),
             events: events_tx.clone(),
-            idle_timeout_secs: config.idle_timeout_secs,
+            idle_timeout_secs: idle_timeout_secs.clone(),
         });
 
         let handle = axum_server::Handle::new();
@@ -181,6 +185,11 @@ impl PhoneMic {
     /// Updates the output gain at runtime (lock-free).
     pub fn set_gain(&self, gain: f32) {
         self.audio.set_gain(gain);
+    }
+
+    /// Updates the idle auto-stop timeout in seconds at runtime (`0` disables).
+    pub fn set_idle_timeout_secs(&self, secs: u64) {
+        self.idle_timeout_secs.store(secs, Ordering::Relaxed);
     }
 
     /// Name of the active output audio device.
