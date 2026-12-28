@@ -321,6 +321,14 @@
           stop('Idle', '');
           return;
         }
+        if (msg.type === 'mute') {
+          if (mediaStream) {
+            mediaStream.getAudioTracks().forEach((t) => { t.enabled = !msg.muted; });
+          }
+          setStatus(msg.muted ? 'Muted' : 'Live', msg.muted ? 'connecting' : 'live');
+          if (msg.muted) vuEl.style.width = '0%';
+          return;
+        }
         if (msg.type !== 'config') return;
         reconnectDelay = 500;
 
@@ -399,6 +407,11 @@
         ws = null;
         if (ev.code === 4000 || ev.reason === 'idle') {
           infoEl.textContent = 'Mic stopped after silence';
+          stop('Idle', '');
+          return;
+        }
+        if (ev.code === 4001 || ev.code === 4002 || ev.reason === 'pc' || ev.reason === 'shutdown') {
+          infoEl.textContent = 'Mic stopped by PC';
           stop('Idle', '');
           return;
         }

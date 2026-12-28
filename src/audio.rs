@@ -273,6 +273,7 @@ pub struct Meters {
     pub input_level_bits: AtomicU32,
     pub buffered_samples: AtomicUsize,
     pub connected: AtomicBool,
+    pub muted: AtomicBool,
     pub client_sample_rate: AtomicU32,
 }
 
@@ -502,7 +503,11 @@ where
     let stream = device.build_output_stream(
         config,
         move |data: &mut [T], _| {
-            let gain = f32::from_bits(gain_bits.load(Ordering::Relaxed));
+            let gain = if meters.muted.load(Ordering::Relaxed) {
+                0.0
+            } else {
+                f32::from_bits(gain_bits.load(Ordering::Relaxed))
+            };
             let occupied = cons.occupied_len();
             meters.buffered_samples.store(occupied, Ordering::Relaxed);
             playback.begin_block(occupied);

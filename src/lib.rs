@@ -11,6 +11,7 @@ pub use config::Config;
 
 use anyhow::{Context, Result};
 use audio::{AudioSession, Meters};
+use server::ControlCmd;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +27,7 @@ pub enum Event {
     PhoneConnected,
     PhoneDisconnected,
     IdleStopped,
+    PhoneStoppedByPc,
     Error(String),
 }
 
@@ -37,8 +39,27 @@ pub struct Stats {
     pub underruns: u64,
     pub dropped_samples: u64,
     pub connected: bool,
+    pub muted: bool,
     pub sample_rate: u32,
     pub client_sample_rate: u32,
+}
+
+/// Thread-safe handle for muting audio or stopping the connected phone from background/tray callbacks.
+#[derive(Clone)]
+pub struct ControlHandle {
+    meters: Arc<Meters>,
+    control_tx: broadcast::Sender<ControlCmd>,
+}
+
+impl ControlHandle {
+    pub fn set_muted(&self, muted: bool) {
+        self.meters.muted.store(muted, Ordering::Relaxed);
+        let _ = self.control_tx.send(ControlCmd::Mute(muted));
+    }
+
+    pub fn stop_phone(&self) {
+        let _ = self.control_tx.send(ControlCmd::Stop("pc"));
+    }
 }
 
 /// Embedded phone-mic streaming engine.
@@ -52,6 +73,7 @@ pub struct PhoneMic {
     audio: AudioSession,
     meters: Arc<Meters>,
     idle_timeout_secs: Arc<AtomicU64>,
+    control_tx: broadcast::Sender<ControlCmd>,
     handle: axum_server::Handle,
     server_task: Option<JoinHandle<()>>,
     events_tx: broadcast::Sender<Event>,
@@ -86,7 +108,15 @@ impl PhoneMic {
         }
 
         let idle_timeout_secs = Arc::new(AtomicU64::new(config.idle_timeout_secs));
-        let startup = Self::start_server(&config, &audio, &events_tx, &idle_timeout_secs).await;
+        let (control_tx, _) = broadcast::channel(8);
+        let startup = Self::start_server(
+            &config,
+            &audio,
+            &events_tx,
+            &idle_timeout_secs,
+            &control_tx,
+        )
+        .await;
         let (url, handle, server_task) = match startup {
             Ok(v) => v,
             Err(err) => {
@@ -105,6 +135,7 @@ impl PhoneMic {
             audio,
             meters,
             idle_timeout_secs,
+            control_tx,
             handle,
             server_task: Some(server_task),
             events_tx,
@@ -116,6 +147,7 @@ impl PhoneMic {
         audio: &AudioSession,
         events_tx: &broadcast::Sender<Event>,
         idle_timeout_secs: &Arc<AtomicU64>,
+        control_tx: &broadcast::Sender<ControlCmd>,
     ) -> Result<(String, axum_server::Handle, JoinHandle<()>)> {
         let bind_ip = if config.usb {
             [127, 0, 0, 1]
@@ -137,6 +169,7 @@ impl PhoneMic {
             meters: audio.meters.clone(),
             events: events_tx.clone(),
             idle_timeout_secs: idle_timeout_secs.clone(),
+            control_tx: control_tx.clone(),
         });
 
         let handle = axum_server::Handle::new();
@@ -187,6 +220,30 @@ impl PhoneMic {
         self.audio.set_gain(gain);
     }
 
+    /// Mutes or unmutes output audio at runtime without disconnecting the phone (lock-free).
+    pub fn set_muted(&self, muted: bool) {
+        self.meters.muted.store(muted, Ordering::Relaxed);
+        let _ = self.control_tx.send(ControlCmd::Mute(muted));
+    }
+
+    /// Returns whether output audio is currently muted.
+    pub fn is_muted(&self) -> bool {
+        self.meters.muted.load(Ordering::Relaxed)
+    }
+
+    /// Tells the connected phone client to stop its microphone while keeping the server running.
+    pub fn stop_phone(&self) {
+        let _ = self.control_tx.send(ControlCmd::Stop("pc"));
+    }
+
+    /// Returns a thread-safe handle for muting or stopping the phone from tray/background callbacks.
+    pub fn control_handle(&self) -> ControlHandle {
+        ControlHandle {
+            meters: self.meters.clone(),
+            control_tx: self.control_tx.clone(),
+        }
+    }
+
     /// Updates the idle auto-stop timeout in seconds at runtime (`0` disables).
     pub fn set_idle_timeout_secs(&self, secs: u64) {
         self.idle_timeout_secs.store(secs, Ordering::Relaxed);
@@ -212,6 +269,7 @@ impl PhoneMic {
             underruns: self.meters.underruns.load(Ordering::Relaxed),
             dropped_samples: self.meters.dropped_samples.load(Ordering::Relaxed),
             connected: self.meters.connected.load(Ordering::Relaxed),
+            muted: self.meters.muted.load(Ordering::Relaxed),
             sample_rate: self.audio.sample_rate,
             client_sample_rate: self.meters.client_sample_rate.load(Ordering::Relaxed),
         }
@@ -224,6 +282,18 @@ impl PhoneMic {
 
     /// Gracefully shuts down the server, closes the audio stream, and removes any USB tunnel.
     pub async fn stop(mut self) {
+        if self.control_tx.receiver_count() > 0 {
+            let _ = self.control_tx.send(ControlCmd::Stop("shutdown"));
+            // Give the WebSocket handler a brief window to flush the stop frame to the phone.
+            for _ in 0..30 {
+                if !self.meters.connected.load(Ordering::Relaxed)
+                    && self.control_tx.receiver_count() == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
         self.handle.graceful_shutdown(Some(Duration::from_secs(1)));
         if let Some(task) = self.server_task.take() {
             let _ = task.await;

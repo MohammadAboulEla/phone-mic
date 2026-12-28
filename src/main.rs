@@ -234,6 +234,9 @@ async fn main() -> Result<()> {
                             cli.idle_timeout
                         );
                     }
+                    Ok(Event::PhoneStoppedByPc) => {
+                        println!("[MIC OFF] Phone mic stopped by PC");
+                    }
                     Ok(Event::Error(msg)) => {
                         eprintln!("Error: {msg}");
                     }

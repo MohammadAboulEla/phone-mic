@@ -2,14 +2,15 @@
 
 use eframe::egui;
 use phone_mic::{
-    is_virtual_device_name, list_output_devices, platform, Config, Event, PhoneMic, Stats,
+    is_virtual_device_name, list_output_devices, platform, Config, ControlHandle, Event, PhoneMic,
+    Stats,
 };
 use qrcode::{Color as QrColor, EcLevel, QrCode};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast;
 
@@ -123,11 +124,16 @@ struct PhoneMicApp {
     routing_warnings: Vec<String>,
     setup_rx: Option<mpsc::Receiver<String>>,
     quitting: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
+    engine_control: Arc<Mutex<Option<ControlHandle>>>,
+    last_muted_ui: bool,
     was_minimized: bool,
     #[cfg(windows)]
     hwnd: Option<isize>,
     #[cfg(windows)]
     _tray: Option<tray_icon::TrayIcon>,
+    #[cfg(windows)]
+    tray_mute_item: Option<tray_icon::menu::MenuItem>,
 }
 
 impl PhoneMicApp {
@@ -136,10 +142,21 @@ impl PhoneMicApp {
         let devices = list_output_devices().unwrap_or_default();
         let routing_warnings = check_routing_warnings();
         let quitting = Arc::new(AtomicBool::new(false));
+        let muted = Arc::new(AtomicBool::new(false));
+        let engine_control = Arc::new(Mutex::new(None));
         #[cfg(windows)]
         let hwnd = extract_hwnd(cc);
         #[cfg(windows)]
-        let tray = setup_tray(&cc.egui_ctx, hwnd, &quitting);
+        let (tray, tray_mute_item) = match setup_tray(
+            &cc.egui_ctx,
+            hwnd,
+            &quitting,
+            &muted,
+            &engine_control,
+        ) {
+            Some((t, m)) => (Some(t), Some(m)),
+            None => (None, None),
+        };
         #[cfg(not(windows))]
         let _ = cc;
         if prefs.start_minimized && !prefs.minimize_to_tray {
@@ -159,11 +176,16 @@ impl PhoneMicApp {
             routing_warnings,
             setup_rx: None,
             quitting,
+            muted,
+            engine_control,
+            last_muted_ui: false,
             was_minimized: false,
             #[cfg(windows)]
             hwnd,
             #[cfg(windows)]
             _tray: tray,
+            #[cfg(windows)]
+            tray_mute_item,
         }
     }
 
@@ -176,6 +198,10 @@ impl PhoneMicApp {
         let cfg = self.prefs.to_config();
         match self.rt.block_on(PhoneMic::start(cfg)) {
             Ok(engine) => {
+                engine.set_muted(self.muted.load(Ordering::Relaxed));
+                if let Ok(mut guard) = self.engine_control.lock() {
+                    *guard = Some(engine.control_handle());
+                }
                 let events = engine.events();
                 let url = engine.url();
                 let dev_name = engine.device_name().to_string();
@@ -203,6 +229,9 @@ impl PhoneMicApp {
     }
 
     fn stop_engine(&mut self) {
+        if let Ok(mut guard) = self.engine_control.lock() {
+            *guard = None;
+        }
         if let Some(engine) = self.engine.take() {
             self.rt.block_on(engine.stop());
         }
@@ -229,6 +258,10 @@ impl PhoneMicApp {
                 Event::IdleStopped => {
                     self.status_kind = StatusKind::Waiting;
                     self.status_msg = "Mic stopped on phone after silence".to_string();
+                }
+                Event::PhoneStoppedByPc => {
+                    self.status_kind = StatusKind::Waiting;
+                    self.status_msg = "Phone mic stopped from PC".to_string();
                 }
                 Event::Error(msg) => {
                     self.status_kind = StatusKind::Error;
@@ -311,6 +344,20 @@ impl eframe::App for PhoneMicApp {
         self.poll_events();
         self.poll_setup();
 
+        let is_muted = self.muted.load(Ordering::Relaxed);
+        if let Some(engine) = self.engine.as_ref() {
+            if engine.is_muted() != is_muted {
+                engine.set_muted(is_muted);
+            }
+        }
+        if is_muted != self.last_muted_ui {
+            self.last_muted_ui = is_muted;
+            #[cfg(windows)]
+            if let Some(item) = self.tray_mute_item.as_ref() {
+                item.set_text(if is_muted { "Unmute Mic" } else { "Mute Mic" });
+            }
+        }
+
         if self.engine.is_some() || self.setup_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
@@ -326,6 +373,9 @@ impl eframe::App for PhoneMicApp {
                     let (label, color) = match self.status_kind {
                         StatusKind::Idle => ("Idle", egui::Color32::from_rgb(148, 163, 184)),
                         StatusKind::Waiting => ("Waiting", egui::Color32::from_rgb(245, 158, 11)),
+                        StatusKind::Live if is_muted => {
+                            ("Muted", egui::Color32::from_rgb(245, 158, 11))
+                        }
                         StatusKind::Live => ("Live", egui::Color32::from_rgb(34, 197, 94)),
                         StatusKind::Error => ("Error", egui::Color32::from_rgb(239, 68, 68)),
                     };
@@ -350,8 +400,35 @@ impl eframe::App for PhoneMicApp {
             }
 
             if let (Some(engine), Some(st)) = (self.engine.as_ref(), stats) {
+                ui.add_space(6.0);
+                let half_w = (ui.available_width() - 8.0).max(80.0) / 2.0;
+                ui.horizontal(|ui| {
+                    let mute_label = if is_muted { "Unmute Mic" } else { "Mute Mic" };
+                    let mut mute_btn = egui::Button::new(egui::RichText::new(mute_label).strong())
+                        .min_size(egui::vec2(half_w, 30.0));
+                    if is_muted {
+                        mute_btn = mute_btn.fill(egui::Color32::from_rgb(180, 83, 9));
+                    }
+                    if ui.add(mute_btn).clicked() {
+                        let next = !is_muted;
+                        self.muted.store(next, Ordering::Relaxed);
+                        engine.set_muted(next);
+                        self.last_muted_ui = next;
+                        #[cfg(windows)]
+                        if let Some(item) = self.tray_mute_item.as_ref() {
+                            item.set_text(if next { "Unmute Mic" } else { "Mute Mic" });
+                        }
+                    }
+
+                    let stop_phone_btn = egui::Button::new("Stop Phone Mic")
+                        .min_size(egui::vec2(half_w, 30.0));
+                    if ui.add_enabled(st.connected, stop_phone_btn).clicked() {
+                        engine.stop_phone();
+                    }
+                });
+
                 ui.add_space(10.0);
-                draw_vu_meter(ui, st.input_level);
+                draw_vu_meter(ui, if is_muted { 0.0 } else { st.input_level });
 
                 ui.add_space(6.0);
                 let url = engine.url();
@@ -562,7 +639,9 @@ fn setup_tray(
     ctx: &egui::Context,
     hwnd: Option<isize>,
     quitting: &Arc<AtomicBool>,
-) -> Option<tray_icon::TrayIcon> {
+    muted: &Arc<AtomicBool>,
+    engine_control: &Arc<Mutex<Option<ControlHandle>>>,
+) -> Option<(tray_icon::TrayIcon, tray_icon::menu::MenuItem)> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -570,10 +649,16 @@ fn setup_tray(
 
     let menu = Menu::new();
     let show_item = MenuItem::new("Show", true, None);
+    let mute_item = MenuItem::new("Mute Mic", true, None);
+    let stop_phone_item = MenuItem::new("Stop Phone Mic", true, None);
     let quit_item = MenuItem::new("Quit", true, None);
     let show_id = show_item.id().clone();
+    let mute_id = mute_item.id().clone();
+    let stop_phone_id = stop_phone_item.id().clone();
     let quit_id = quit_item.id().clone();
     let _ = menu.append(&show_item);
+    let _ = menu.append(&mute_item);
+    let _ = menu.append(&stop_phone_item);
     let _ = menu.append(&quit_item);
 
     let icon = Icon::from_rgba(build_app_icon_rgba(), 32, 32).ok()?;
@@ -602,9 +687,27 @@ fn setup_tray(
 
     let menu_ctx = ctx.clone();
     let quit_flag = quitting.clone();
+    let mute_flag = muted.clone();
+    let ctrl_ref = engine_control.clone();
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         if event.id == show_id {
             restore_window(&menu_ctx, hwnd);
+        } else if event.id == mute_id {
+            let next = !mute_flag.load(Ordering::Relaxed);
+            mute_flag.store(next, Ordering::Relaxed);
+            if let Ok(guard) = ctrl_ref.lock() {
+                if let Some(ctrl) = guard.as_ref() {
+                    ctrl.set_muted(next);
+                }
+            }
+            menu_ctx.request_repaint();
+        } else if event.id == stop_phone_id {
+            if let Ok(guard) = ctrl_ref.lock() {
+                if let Some(ctrl) = guard.as_ref() {
+                    ctrl.stop_phone();
+                }
+            }
+            menu_ctx.request_repaint();
         } else if event.id == quit_id {
             quit_flag.store(true, Ordering::SeqCst);
             if let Some(h) = hwnd {
@@ -619,7 +722,7 @@ fn setup_tray(
         }
     }));
 
-    Some(tray)
+    Some((tray, mute_item))
 }
 
 #[cfg(windows)]

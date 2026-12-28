@@ -1,5 +1,6 @@
 package com.phonemic.app;
 
+import android.app.Activity;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -21,6 +22,7 @@ import android.os.PowerManager;
 
 import org.json.JSONObject;
 
+import java.lang.ref.WeakReference;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -49,8 +51,9 @@ public final class MicService extends Service {
     }
 
     private static volatile StateListener listener;
+    private static volatile WeakReference<Activity> activityRef;
     private static volatile boolean running = false;
-    private static volatile String currentStatus = "Idle";
+    private static volatile String currentStatus = "Disconnected";
     private static volatile String currentKind = "idle";
     private static volatile String currentInfo = "";
     private static volatile int currentLevel = 0;
@@ -61,6 +64,8 @@ public final class MicService extends Service {
     private volatile boolean optAgc = true;
     private volatile boolean optAec = false;
     private volatile String serverUrl = "";
+    private volatile boolean remoteMuted = false;
+    private volatile int lastRequestedRate = 48000;
 
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
@@ -78,6 +83,31 @@ public final class MicService extends Service {
         if (l != null) {
             l.onStateChanged(running, currentStatus, currentKind, currentInfo);
             l.onLevelChanged(currentLevel);
+        }
+    }
+
+    public static void registerActivity(Activity activity) {
+        activityRef = new WeakReference<>(activity);
+    }
+
+    public static void unregisterActivity(Activity activity) {
+        WeakReference<Activity> ref = activityRef;
+        if (ref != null && ref.get() == activity) {
+            activityRef = null;
+        }
+    }
+
+    private static void closeAppOnShutdown() {
+        WeakReference<Activity> ref = activityRef;
+        Activity act = ref != null ? ref.get() : null;
+        if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+            act.runOnUiThread(() -> {
+                try {
+                    act.finishAndRemoveTask();
+                } catch (Exception ignored) {
+                    act.finish();
+                }
+            });
         }
     }
 
@@ -122,12 +152,12 @@ public final class MicService extends Service {
         }
         String action = intent.getAction();
         if (ACTION_STOP.equals(action)) {
-            stopStreaming("Idle", "idle", "");
+            stopStreaming("Disconnected", "idle", "");
             return START_NOT_STICKY;
         }
         if (ACTION_SET_BOOST.equals(action)) {
             boost = clampBoost(intent.getFloatExtra(EXTRA_BOOST, 1.0f));
-            return START_STICKY;
+            return START_NOT_STICKY;
         }
         if (ACTION_START.equals(action)) {
             String url = intent.getStringExtra(EXTRA_URL);
@@ -137,7 +167,7 @@ public final class MicService extends Service {
             optAec = intent.getBooleanExtra(EXTRA_AEC, false);
 
             if (url == null || url.trim().isEmpty()) {
-                emitState(false, "Error", "error", "Enter server URL first");
+                emitState(false, "Disconnected", "error", "Enter server URL in Settings");
                 stopSelf();
                 return START_NOT_STICKY;
             }
@@ -155,7 +185,7 @@ public final class MicService extends Service {
                 workerThread = new Thread(this::runSessionLoop, "PhoneMicWorker");
                 workerThread.start();
             }
-            return START_STICKY;
+            return START_NOT_STICKY;
         }
         return START_NOT_STICKY;
     }
@@ -224,6 +254,11 @@ public final class MicService extends Service {
     }
 
     private void acquireLocks() {
+        acquireWakeLock();
+        acquireWifiLock();
+    }
+
+    private void acquireWakeLock() {
         try {
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
             if (pm != null && wakeLock == null) {
@@ -233,7 +268,9 @@ public final class MicService extends Service {
             }
         } catch (Exception ignored) {
         }
+    }
 
+    private void acquireWifiLock() {
         try {
             WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
             if (wm != null && wifiLock == null) {
@@ -248,15 +285,7 @@ public final class MicService extends Service {
         }
     }
 
-    private void releaseLocks() {
-        try {
-            if (wakeLock != null && wakeLock.isHeld()) {
-                wakeLock.release();
-            }
-        } catch (Exception ignored) {
-        }
-        wakeLock = null;
-
+    private void releaseWifiLock() {
         try {
             if (wifiLock != null && wifiLock.isHeld()) {
                 wifiLock.release();
@@ -266,26 +295,51 @@ public final class MicService extends Service {
         wifiLock = null;
     }
 
+    private void releaseLocks() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) {
+                wakeLock.release();
+            }
+        } catch (Exception ignored) {
+        }
+        wakeLock = null;
+
+        releaseWifiLock();
+    }
+
     private void runSessionLoop() {
         int delayMs = 500;
-        String finalStatus = "Idle";
+        String finalStatus = "Disconnected";
         String finalKind = "idle";
         String finalInfo = "";
+        boolean shouldCloseApp = false;
+        boolean everConnected = false;
 
         while (active.get()) {
             final boolean[] stopNoReconnect = {false};
+            final boolean[] closeApp = {false};
+            final boolean[] connectedThisSession = {false};
             final String[] stopInfo = {""};
             final int[] serverRate = {48000};
             final WsClient ws;
 
             try {
-                ws = WsClient.connect(serverUrl, 5000);
+                int timeoutMs = everConnected ? 5000 : 3000;
+                ws = WsClient.connect(serverUrl, timeoutMs);
                 activeWs = ws;
             } catch (Exception ex) {
                 if (!active.get()) {
                     break;
                 }
                 String msg = ex.getMessage() != null ? ex.getMessage() : "Connection failed";
+                if (!everConnected) {
+                    // Fail fast when the PC server is offline at launch instead of staying stuck in background.
+                    finalStatus = "Offline";
+                    finalKind = "error";
+                    finalInfo = "PC server not reachable (" + msg + ")";
+                    active.set(false);
+                    break;
+                }
                 emitState(true, "Reconnecting", "connecting", msg);
                 updateNotification("Reconnecting...");
                 sleepQuietly(delayMs);
@@ -307,16 +361,39 @@ public final class MicService extends Service {
                             if ("stop".equals(type)) {
                                 String reason = obj.optString("reason", "");
                                 stopNoReconnect[0] = true;
-                                stopInfo[0] = "idle".equals(reason)
-                                        ? "Mic stopped after silence"
-                                        : "Mic stopped by PC";
+                                if ("shutdown".equals(reason)) {
+                                    closeApp[0] = true;
+                                    stopInfo[0] = "PC app closed";
+                                } else if ("idle".equals(reason)) {
+                                    stopInfo[0] = "Stopped after silence";
+                                } else {
+                                    stopInfo[0] = "Stopped by PC";
+                                }
                                 ws.close();
                                 return;
                             }
                             if ("config".equals(type)) {
+                                connectedThisSession[0] = true;
                                 currentDelayRef[0] = 500;
                                 serverRate[0] = obj.optInt("sampleRate", 48000);
-                                startCaptureIfNeeded(ws, serverRate[0]);
+                                lastRequestedRate = serverRate[0];
+                                boolean initiallyMuted = obj.optBoolean("muted", false);
+                                if (initiallyMuted) {
+                                    enterMutedStandby(ws, serverRate[0], true);
+                                } else {
+                                    remoteMuted = false;
+                                    acquireWifiLock();
+                                    startCaptureIfNeeded(ws, serverRate[0]);
+                                }
+                            } else if ("mute".equals(type)) {
+                                boolean muted = obj.optBoolean("muted", false);
+                                if (muted) {
+                                    enterMutedStandby(ws, lastRequestedRate, false);
+                                } else if (remoteMuted || activeRecord == null) {
+                                    remoteMuted = false;
+                                    acquireWifiLock();
+                                    startCaptureIfNeeded(ws, lastRequestedRate);
+                                }
                             }
                         } catch (Exception ex) {
                             emitState(true, "Error", "error", ex.getMessage() != null ? ex.getMessage() : "Audio error");
@@ -327,7 +404,14 @@ public final class MicService extends Service {
                     public void onClose(int code, String reason) {
                         if (code == 4000 || "idle".equals(reason)) {
                             stopNoReconnect[0] = true;
-                            stopInfo[0] = "Mic stopped after silence";
+                            stopInfo[0] = "Stopped after silence";
+                        } else if (code == 4001 || "pc".equals(reason)) {
+                            stopNoReconnect[0] = true;
+                            stopInfo[0] = "Stopped by PC";
+                        } else if (code == 4002 || "shutdown".equals(reason)) {
+                            stopNoReconnect[0] = true;
+                            closeApp[0] = true;
+                            stopInfo[0] = "PC app closed";
                         }
                     }
                 });
@@ -342,13 +426,25 @@ public final class MicService extends Service {
                 }
             }
 
+            if (connectedThisSession[0]) {
+                everConnected = true;
+            }
             delayMs = currentDelayRef[0];
             if (stopNoReconnect[0]) {
                 finalInfo = stopInfo[0];
+                shouldCloseApp = closeApp[0];
                 active.set(false);
                 break;
             }
             if (!active.get()) {
+                break;
+            }
+
+            if (!everConnected) {
+                finalStatus = "Offline";
+                finalKind = "error";
+                finalInfo = "PC server closed connection";
+                active.set(false);
                 break;
             }
 
@@ -365,6 +461,28 @@ public final class MicService extends Service {
         emitState(false, finalStatus, finalKind, finalInfo);
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
+        if (shouldCloseApp) {
+            closeAppOnShutdown();
+        }
+    }
+
+    private synchronized void enterMutedStandby(WsClient ws, int sampleRate, boolean sendInit) {
+        remoteMuted = true;
+        // Release AudioRecord and Wi-Fi lock so the hardware mic sensor turns off and power draw drops.
+        teardownAudio();
+        releaseWifiLock();
+        if (sendInit) {
+            try {
+                JSONObject init = new JSONObject();
+                init.put("type", "init");
+                init.put("sampleRate", sampleRate);
+                ws.sendText(init.toString());
+            } catch (Exception ignored) {
+            }
+        }
+        emitLevel(0);
+        emitState(true, "Muted", "connecting", "Muted from PC (mic off)");
+        updateNotification("Muted (mic off — standby)");
     }
 
     private synchronized void startCaptureIfNeeded(WsClient ws, int requestedRate) {
@@ -565,9 +683,15 @@ public final class MicService extends Service {
 
     private void stopStreaming(String status, String kind, String info) {
         active.set(false);
-        WsClient ws = activeWs;
+        // Close the socket off the main thread to avoid NetworkOnMainThreadException.
+        final WsClient ws = activeWs;
+        activeWs = null;
         if (ws != null) {
-            ws.sendClose(1000, "user_stop");
+            new Thread(() -> ws.sendClose(1000, "user_stop"), "PhoneMicClose").start();
+        }
+        Thread wt = workerThread;
+        if (wt != null) {
+            wt.interrupt();
         }
         teardownAudio();
         releaseLocks();
@@ -587,15 +711,16 @@ public final class MicService extends Service {
     @Override
     public void onDestroy() {
         active.set(false);
-        WsClient ws = activeWs;
+        final WsClient ws = activeWs;
+        activeWs = null;
         if (ws != null) {
-            ws.close();
+            new Thread(ws::close, "PhoneMicClose").start();
         }
         teardownAudio();
         releaseLocks();
         emitLevel(0);
         if (running) {
-            emitState(false, "Idle", "idle", "");
+            emitState(false, "Disconnected", "idle", "");
         }
         super.onDestroy();
     }

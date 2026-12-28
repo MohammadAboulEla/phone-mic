@@ -23,6 +23,13 @@ const IDLE_VOICE_FRAMES: u32 = 5;
 /// Silence gap tolerated between active frames before resetting the frame counter.
 const IDLE_VOICE_GAP_MS: u64 = 150;
 
+/// Control command sent from the PC engine to the active phone WebSocket session.
+#[derive(Debug, Clone, Copy)]
+pub enum ControlCmd {
+    Stop(&'static str),
+    Mute(bool),
+}
+
 /// Shared server state passed to HTTP and WebSocket handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -33,6 +40,7 @@ pub struct AppState {
     pub meters: Arc<Meters>,
     pub events: broadcast::Sender<Event>,
     pub idle_timeout_secs: Arc<AtomicU64>,
+    pub control_tx: broadcast::Sender<ControlCmd>,
 }
 
 #[derive(Serialize)]
@@ -43,11 +51,19 @@ struct ServerStopMsg {
 }
 
 #[derive(Serialize)]
+struct ServerMuteMsg {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    muted: bool,
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ServerConfigMsg {
     #[serde(rename = "type")]
     msg_type: &'static str,
     sample_rate: u32,
+    muted: bool,
 }
 
 #[derive(Deserialize)]
@@ -80,6 +96,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let cfg = ServerConfigMsg {
         msg_type: "config",
         sample_rate: state.device_sample_rate,
+        muted: state.meters.muted.load(Ordering::Relaxed),
     };
     if let Ok(json) = serde_json::to_string(&cfg) {
         if socket.send(Message::Text(json)).await.is_err() {
@@ -90,13 +107,16 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let mut resampler = LinearResampler::new(state.device_sample_rate, state.device_sample_rate);
     let mut pcm_buf: Vec<f32> = Vec::with_capacity(1024);
     let mut initialized = false;
-    let mut idle_stopped = false;
+    let mut remote_stopped = false;
     let mut last_voice = Instant::now();
     let mut voice_frames: u32 = 0;
     let mut last_loud_frame: Option<Instant> = None;
     let mut prev_timeout = state.idle_timeout_secs.load(Ordering::Relaxed);
     let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
     idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut ping_tick = tokio::time::interval(Duration::from_secs(20));
+    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut control_rx = state.control_tx.subscribe();
 
     loop {
         tokio::select! {
@@ -182,6 +202,10 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                 }
             }
             _ = idle_tick.tick(), if initialized => {
+                if state.meters.muted.load(Ordering::Relaxed) {
+                    last_voice = Instant::now();
+                    continue;
+                }
                 let timeout = state.idle_timeout_secs.load(Ordering::Relaxed);
                 if timeout > 0 && prev_timeout == 0 {
                     last_voice = Instant::now();
@@ -200,9 +224,53 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                             reason: Cow::Borrowed("idle"),
                         })))
                         .await;
-                    idle_stopped = true;
+                    remote_stopped = true;
                     let _ = state.events.send(Event::IdleStopped);
                     break;
+                }
+            }
+            _ = ping_tick.tick(), if initialized => {
+                if socket.send(Message::Ping(Vec::new())).await.is_err() {
+                    break;
+                }
+            }
+            Ok(cmd) = control_rx.recv() => {
+                match cmd {
+                    ControlCmd::Mute(muted) => {
+                        if muted {
+                            state.meters.input_level_bits.store(0, Ordering::Relaxed);
+                        } else {
+                            last_voice = Instant::now();
+                        }
+                        if let Ok(json) = serde_json::to_string(&ServerMuteMsg {
+                            msg_type: "mute",
+                            muted,
+                        }) {
+                            if socket.send(Message::Text(json)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    ControlCmd::Stop(reason) => {
+                        if let Ok(json) = serde_json::to_string(&ServerStopMsg {
+                            msg_type: "stop",
+                            reason,
+                        }) {
+                            let _ = socket.send(Message::Text(json)).await;
+                        }
+                        let close_code = if reason == "shutdown" { 4002 } else { 4001 };
+                        let _ = socket
+                            .send(Message::Close(Some(CloseFrame {
+                                code: close_code,
+                                reason: Cow::Borrowed(reason),
+                            })))
+                            .await;
+                        remote_stopped = true;
+                        if reason != "shutdown" {
+                            let _ = state.events.send(Event::PhoneStoppedByPc);
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -212,7 +280,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         state.meters.connected.store(false, Ordering::Relaxed);
         state.meters.input_level_bits.store(0, Ordering::Relaxed);
         state.meters.client_sample_rate.store(0, Ordering::Relaxed);
-        if initialized && !idle_stopped {
+        if initialized && !remote_stopped {
             let _ = state.events.send(Event::PhoneDisconnected);
         }
     }
