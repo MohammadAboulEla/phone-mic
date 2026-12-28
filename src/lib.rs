@@ -26,7 +26,7 @@ use tokio::task::JoinHandle;
 pub enum Event {
     PhoneConnected,
     PhoneDisconnected,
-    IdleStopped,
+    IdleMuted,
     PhoneStoppedByPc,
     Error(String),
 }
@@ -52,6 +52,10 @@ pub struct ControlHandle {
 }
 
 impl ControlHandle {
+    pub fn is_muted(&self) -> bool {
+        self.meters.muted.load(Ordering::Relaxed)
+    }
+
     pub fn set_muted(&self, muted: bool) {
         self.meters.muted.store(muted, Ordering::Relaxed);
         let _ = self.control_tx.send(ControlCmd::Mute(muted));

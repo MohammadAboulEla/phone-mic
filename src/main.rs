@@ -41,7 +41,7 @@ struct Cli {
     #[arg(short, long, default_value_t = 60)]
     buffer_ms: u32,
 
-    /// Seconds of silence before stopping the phone mic (0 disables)
+    /// Seconds of silence before auto-muting the phone mic (0 disables)
     #[arg(long, default_value_t = 300)]
     idle_timeout: u64,
 }
@@ -199,7 +199,7 @@ async fn main() -> Result<()> {
     }
 
     if cli.idle_timeout > 0 {
-        println!("Idle auto-stop: {}s", cli.idle_timeout);
+        println!("Idle auto-mute: {}s", cli.idle_timeout);
     }
 
     let mut events = engine.events();
@@ -228,9 +228,9 @@ async fn main() -> Result<()> {
                     Ok(Event::PhoneDisconnected) => {
                         println!("[MIC OFF] Phone disconnected");
                     }
-                    Ok(Event::IdleStopped) => {
+                    Ok(Event::IdleMuted) => {
                         println!(
-                            "\x07[MIC OFF] Mic stopped on phone after {}s of silence (tap Start Mic on phone to resume).",
+                            "\x07[MIC MUTED] Mic auto-muted on phone after {}s of silence.",
                             cli.idle_timeout
                         );
                     }

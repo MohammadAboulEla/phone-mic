@@ -212,21 +212,17 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                 }
                 prev_timeout = timeout;
                 if timeout > 0 && last_voice.elapsed() >= Duration::from_secs(timeout) {
-                    if let Ok(json) = serde_json::to_string(&ServerStopMsg {
-                        msg_type: "stop",
-                        reason: "idle",
+                    state.meters.muted.store(true, Ordering::Relaxed);
+                    state.meters.input_level_bits.store(0, Ordering::Relaxed);
+                    if let Ok(json) = serde_json::to_string(&ServerMuteMsg {
+                        msg_type: "mute",
+                        muted: true,
                     }) {
-                        let _ = socket.send(Message::Text(json)).await;
+                        if socket.send(Message::Text(json)).await.is_err() {
+                            break;
+                        }
                     }
-                    let _ = socket
-                        .send(Message::Close(Some(CloseFrame {
-                            code: 4000,
-                            reason: Cow::Borrowed("idle"),
-                        })))
-                        .await;
-                    remote_stopped = true;
-                    let _ = state.events.send(Event::IdleStopped);
-                    break;
+                    let _ = state.events.send(Event::IdleMuted);
                 }
             }
             _ = ping_tick.tick(), if initialized => {

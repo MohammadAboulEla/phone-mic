@@ -7,6 +7,7 @@ use phone_mic::{
 };
 use qrcode::{Color as QrColor, EcLevel, QrCode};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +32,7 @@ struct GuiPrefs {
     buffer_ms: u32,
     idle_auto_stop: bool,
     idle_timeout_secs: u64,
+    auto_start_server: bool,
     minimize_to_tray: bool,
     start_minimized: bool,
 }
@@ -46,6 +48,7 @@ impl Default for GuiPrefs {
             buffer_ms: cfg.buffer_ms,
             idle_auto_stop: cfg.idle_timeout_secs > 0,
             idle_timeout_secs: cfg.idle_timeout_secs.max(10),
+            auto_start_server: false,
             minimize_to_tray: false,
             start_minimized: false,
         }
@@ -125,9 +128,11 @@ struct PhoneMicApp {
     setup_rx: Option<mpsc::Receiver<String>>,
     quitting: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
+    tray_label_muted: Arc<AtomicBool>,
     engine_control: Arc<Mutex<Option<ControlHandle>>>,
     last_muted_ui: bool,
     was_minimized: bool,
+    pending_start_minimized: u8,
     #[cfg(windows)]
     hwnd: Option<isize>,
     #[cfg(windows)]
@@ -143,6 +148,7 @@ impl PhoneMicApp {
         let routing_warnings = check_routing_warnings();
         let quitting = Arc::new(AtomicBool::new(false));
         let muted = Arc::new(AtomicBool::new(false));
+        let tray_label_muted = Arc::new(AtomicBool::new(false));
         let engine_control = Arc::new(Mutex::new(None));
         #[cfg(windows)]
         let hwnd = extract_hwnd(cc);
@@ -152,6 +158,7 @@ impl PhoneMicApp {
             hwnd,
             &quitting,
             &muted,
+            &tray_label_muted,
             &engine_control,
         ) {
             Some((t, m)) => (Some(t), Some(m)),
@@ -159,12 +166,10 @@ impl PhoneMicApp {
         };
         #[cfg(not(windows))]
         let _ = cc;
-        if prefs.start_minimized && !prefs.minimize_to_tray {
-            cc.egui_ctx
-                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-        }
 
-        Self {
+        let auto_start = prefs.auto_start_server;
+        let pending_start_minimized = if prefs.start_minimized { 2 } else { 0 };
+        let mut app = Self {
             rt,
             prefs,
             devices,
@@ -177,16 +182,22 @@ impl PhoneMicApp {
             setup_rx: None,
             quitting,
             muted,
+            tray_label_muted,
             engine_control,
             last_muted_ui: false,
             was_minimized: false,
+            pending_start_minimized,
             #[cfg(windows)]
             hwnd,
             #[cfg(windows)]
             _tray: tray,
             #[cfg(windows)]
             tray_mute_item,
+        };
+        if auto_start {
+            app.start_engine(&cc.egui_ctx);
         }
+        app
     }
 
     fn refresh_devices_and_warnings(&mut self) {
@@ -255,9 +266,9 @@ impl PhoneMicApp {
                     self.status_kind = StatusKind::Waiting;
                     self.status_msg = "Phone disconnected — waiting for connection".to_string();
                 }
-                Event::IdleStopped => {
-                    self.status_kind = StatusKind::Waiting;
-                    self.status_msg = "Mic stopped on phone after silence".to_string();
+                Event::IdleMuted => {
+                    self.muted.store(true, Ordering::Relaxed);
+                    self.status_msg = "Mic auto-muted after silence (click Unmute to resume)".to_string();
                 }
                 Event::PhoneStoppedByPc => {
                     self.status_kind = StatusKind::Waiting;
@@ -293,6 +304,40 @@ impl PhoneMicApp {
             let msg = run_vb_cable_setup();
             let _ = tx.send(msg);
         });
+    }
+
+    fn apply_pending_start_minimized(&mut self, ctx: &egui::Context) {
+        if self.pending_start_minimized == 0 {
+            return;
+        }
+        self.pending_start_minimized -= 1;
+        if self.pending_start_minimized > 0 {
+            // Wait one frame so eframe finishes its initial post-paint show before hiding/minimizing.
+            ctx.request_repaint();
+            return;
+        }
+
+        if self.prefs.minimize_to_tray {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            #[cfg(windows)]
+            if let Some(h) = self.hwnd {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+                unsafe {
+                    let _ = ShowWindow(HWND(h), SW_HIDE);
+                }
+            }
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            #[cfg(windows)]
+            if let Some(h) = self.hwnd {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
+                unsafe {
+                    let _ = ShowWindow(HWND(h), SW_MINIMIZE);
+                }
+            }
+        }
     }
 
     fn handle_tray_window_state(&mut self, ctx: &egui::Context) {
@@ -340,18 +385,21 @@ impl PhoneMicApp {
 
 impl eframe::App for PhoneMicApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.apply_pending_start_minimized(ctx);
         self.handle_tray_window_state(ctx);
         self.poll_events();
         self.poll_setup();
 
-        let is_muted = self.muted.load(Ordering::Relaxed);
-        if let Some(engine) = self.engine.as_ref() {
-            if engine.is_muted() != is_muted {
-                engine.set_muted(is_muted);
-            }
-        }
+        let is_muted = if let Some(engine) = self.engine.as_ref() {
+            let live_muted = engine.is_muted();
+            self.muted.store(live_muted, Ordering::Relaxed);
+            live_muted
+        } else {
+            self.muted.load(Ordering::Relaxed)
+        };
         if is_muted != self.last_muted_ui {
             self.last_muted_ui = is_muted;
+            self.tray_label_muted.store(is_muted, Ordering::Relaxed);
             #[cfg(windows)]
             if let Some(item) = self.tray_mute_item.as_ref() {
                 item.set_text(if is_muted { "Unmute Mic" } else { "Mute Mic" });
@@ -414,6 +462,7 @@ impl eframe::App for PhoneMicApp {
                         self.muted.store(next, Ordering::Relaxed);
                         engine.set_muted(next);
                         self.last_muted_ui = next;
+                        self.tray_label_muted.store(next, Ordering::Relaxed);
                         #[cfg(windows)]
                         if let Some(item) = self.tray_mute_item.as_ref() {
                             item.set_text(if next { "Unmute Mic" } else { "Mute Mic" });
@@ -557,7 +606,7 @@ impl eframe::App for PhoneMicApp {
 
             ui.horizontal(|ui| {
                 let mut idle_changed = ui
-                    .checkbox(&mut self.prefs.idle_auto_stop, "Idle auto-stop")
+                    .checkbox(&mut self.prefs.idle_auto_stop, "Idle auto-mute")
                     .changed();
                 idle_changed |= ui
                     .add_enabled(
@@ -581,6 +630,9 @@ impl eframe::App for PhoneMicApp {
             });
 
             ui.horizontal(|ui| {
+                prefs_changed |= ui
+                    .checkbox(&mut self.prefs.auto_start_server, "Auto-start server")
+                    .changed();
                 prefs_changed |= ui
                     .checkbox(&mut self.prefs.minimize_to_tray, "Minimize to tray")
                     .changed();
@@ -635,11 +687,28 @@ fn extract_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
 }
 
 #[cfg(windows)]
+thread_local! {
+    static TRAY_MUTE_ITEM: RefCell<Option<tray_icon::menu::MenuItem>> = const { RefCell::new(None) };
+}
+
+#[cfg(windows)]
+fn set_tray_mute_label(muted: bool) {
+    TRAY_MUTE_ITEM.with(|cell| {
+        if let Ok(guard) = cell.try_borrow() {
+            if let Some(item) = guard.as_ref() {
+                item.set_text(if muted { "Unmute Mic" } else { "Mute Mic" });
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
 fn setup_tray(
     ctx: &egui::Context,
     hwnd: Option<isize>,
     quitting: &Arc<AtomicBool>,
     muted: &Arc<AtomicBool>,
+    tray_label_muted: &Arc<AtomicBool>,
     engine_control: &Arc<Mutex<Option<ControlHandle>>>,
 ) -> Option<(tray_icon::TrayIcon, tray_icon::menu::MenuItem)> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem};
@@ -661,7 +730,11 @@ fn setup_tray(
     let _ = menu.append(&stop_phone_item);
     let _ = menu.append(&quit_item);
 
-    let icon = Icon::from_rgba(build_app_icon_rgba(), 32, 32).ok()?;
+    TRAY_MUTE_ITEM.with(|cell| {
+        *cell.borrow_mut() = Some(mute_item.clone());
+    });
+
+    let icon = Icon::from_rgba(build_app_icon_rgba(32), 32, 32).ok()?;
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("Phone Mic")
@@ -670,7 +743,21 @@ fn setup_tray(
         .ok()?;
 
     let click_ctx = ctx.clone();
+    let tray_mute_flag = muted.clone();
+    let tray_ctrl_ref = engine_control.clone();
+    let tray_label_for_icon = tray_label_muted.clone();
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        // Sync the tray label outside muda's WM_COMMAND borrow_mut() so it never panics.
+        let live_muted = tray_ctrl_ref
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(ControlHandle::is_muted))
+            .unwrap_or_else(|| tray_mute_flag.load(Ordering::Relaxed));
+        if tray_label_for_icon.swap(live_muted, Ordering::Relaxed) != live_muted {
+            tray_mute_flag.store(live_muted, Ordering::Relaxed);
+            set_tray_mute_label(live_muted);
+        }
+
         if let TrayIconEvent::Click {
             button: MouseButton::Left,
             button_state: MouseButtonState::Up,
@@ -693,13 +780,20 @@ fn setup_tray(
         if event.id == show_id {
             restore_window(&menu_ctx, hwnd);
         } else if event.id == mute_id {
-            let next = !mute_flag.load(Ordering::Relaxed);
-            mute_flag.store(next, Ordering::Relaxed);
-            if let Ok(guard) = ctrl_ref.lock() {
+            let next = if let Ok(guard) = ctrl_ref.lock() {
                 if let Some(ctrl) = guard.as_ref() {
+                    let next = !ctrl.is_muted();
                     ctrl.set_muted(next);
+                    next
+                } else {
+                    !mute_flag.load(Ordering::Relaxed)
                 }
-            }
+            } else {
+                !mute_flag.load(Ordering::Relaxed)
+            };
+            mute_flag.store(next, Ordering::Relaxed);
+            // Do not call set_text() inside MenuEvent: muda holds item.borrow_mut() during WM_COMMAND.
+            // The next TrayIconEvent or update() frame syncs the label safely.
             menu_ctx.request_repaint();
         } else if event.id == stop_phone_id {
             if let Ok(guard) = ctrl_ref.lock() {
@@ -749,23 +843,86 @@ fn restore_window(ctx: &egui::Context, hwnd: Option<isize>) {
     ctx.request_repaint();
 }
 
-fn build_app_icon_rgba() -> Vec<u8> {
-    let size = 32usize;
+fn build_app_icon_rgba(size: usize) -> Vec<u8> {
+    // Supersampled 4x4 rendering matching android/res/drawable/ic_mic.xml (48x48 viewBox).
     let mut rgba = vec![0u8; size * size * 4];
-    let center = 15.5f32;
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = (y * size + x) * 4;
-            if dist <= 14.5 {
-                // Dark slate circle with a green center indicator.
-                if dist <= 6.5 {
-                    rgba[idx..idx + 4].copy_from_slice(&[34, 197, 94, 255]);
-                } else {
-                    rgba[idx..idx + 4].copy_from_slice(&[30, 41, 59, 255]);
+    let bg = [15.0f32, 23.0, 42.0];
+    let fg = [34.0f32, 197.0, 94.0];
+
+    let in_rounded_square = |x: f32, y: f32| -> bool {
+        let r = 10.0f32;
+        let cx = (x - 24.0).abs() - (24.0 - r);
+        let cy = (y - 24.0).abs() - (24.0 - r);
+        if cx <= 0.0 || cy <= 0.0 {
+            x >= 0.0 && x <= 48.0 && y >= 0.0 && y <= 48.0
+        } else {
+            cx * cx + cy * cy <= r * r
+        }
+    };
+
+    let in_mic_glyph = |x: f32, y: f32| -> bool {
+        // Capsule: x in [19, 29], y in [10, 30] with semicircular caps of radius 5.
+        let cap_dx = x - 24.0;
+        let cap_y = y.clamp(15.0, 25.0);
+        let cap_dy = y - cap_y;
+        if cap_dx * cap_dx + cap_dy * cap_dy <= 25.0 {
+            return true;
+        }
+        // Lower cradle arc: center (24, 24), inner r=6.2, outer r=9.0, y >= 24.
+        if y >= 24.0 {
+            let adx = x - 24.0;
+            let ady = y - 24.0;
+            let d2 = adx * adx + ady * ady;
+            if d2 >= 6.2 * 6.2 && d2 <= 9.0 * 9.0 {
+                return true;
+            }
+        }
+        // Rounded arc end caps at (16.4, 24) and (31.6, 24), radius 1.4.
+        for end_x in [16.4f32, 31.6f32] {
+            let edx = x - end_x;
+            let edy = y - 24.0;
+            if edx * edx + edy * edy <= 1.4 * 1.4 {
+                return true;
+            }
+        }
+        // Stem: x in [22.5, 25.5], y in [31.6, 38.4].
+        if (22.5..=25.5).contains(&x) && (31.6..=38.4).contains(&y) {
+            return true;
+        }
+        // Base bar with rounded ends: y=38.4, x in [18.5, 29.5], half-thickness 1.4.
+        let bx = x.clamp(18.5, 29.5);
+        let bdx = x - bx;
+        let bdy = y - 38.4;
+        bdx * bdx + bdy * bdy <= 1.4 * 1.4
+    };
+
+    let scale = 48.0 / size as f32;
+    for py in 0..size {
+        for px in 0..size {
+            let mut r_sum = 0.0f32;
+            let mut g_sum = 0.0f32;
+            let mut b_sum = 0.0f32;
+            let mut a_sum = 0.0f32;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let x = (px as f32 + (sx as f32 + 0.5) * 0.25) * scale;
+                    let y = (py as f32 + (sy as f32 + 0.5) * 0.25) * scale;
+                    if in_rounded_square(x, y) {
+                        let col = if in_mic_glyph(x, y) { fg } else { bg };
+                        r_sum += col[0];
+                        g_sum += col[1];
+                        b_sum += col[2];
+                        a_sum += 255.0;
+                    }
                 }
+            }
+            let idx = (py * size + px) * 4;
+            if a_sum > 0.0 {
+                let cov = a_sum / 255.0;
+                rgba[idx] = (r_sum / cov).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 1] = (g_sum / cov).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 2] = (b_sum / cov).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 3] = (a_sum / 16.0).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -874,12 +1031,65 @@ fn run_vb_cable_setup() -> String {
     "VB-CABLE setup is only supported on Windows.".to_string()
 }
 
+#[cfg(windows)]
+struct SingleInstanceGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+/// Ensures only one `phone-mic-gui` runs at a time; focuses the existing window if already open.
+#[cfg(windows)]
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        SW_SHOW,
+    };
+
+    let mutex_name: Vec<u16> = "Local\\PhoneMicGuiSingleInstance\0"
+        .encode_utf16()
+        .collect();
+    let handle = unsafe { CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr())).ok()? };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        let title: Vec<u16> = "Phone Mic\0".encode_utf16().collect();
+        unsafe {
+            let existing = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr()));
+            if existing.0 != 0 {
+                if IsIconic(existing).as_bool() {
+                    let _ = ShowWindow(existing, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(existing, SW_SHOW);
+                }
+                let _ = BringWindowToTop(existing);
+                let _ = SetForegroundWindow(existing);
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+        }
+        return None;
+    }
+    Some(SingleInstanceGuard(handle))
+}
+
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    let _single_instance = match acquire_single_instance() {
+        Some(guard) => guard,
+        None => return Ok(()),
+    };
+
     let prefs = GuiPrefs::load();
     let icon = egui::IconData {
-        rgba: build_app_icon_rgba(),
-        width: 32,
-        height: 32,
+        rgba: build_app_icon_rgba(64),
+        width: 64,
+        height: 64,
     };
 
     let mut viewport = egui::ViewportBuilder::default()
