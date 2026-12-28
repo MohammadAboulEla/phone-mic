@@ -1,2 +1,6 @@
 /target
 /vendor
+/android/build
+/android/debug.keystore
+/android/phone-mic.apk
+/android/phone-mic.apk.idsig
